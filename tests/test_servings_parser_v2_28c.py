@@ -7,6 +7,11 @@ count prefixes alongside "pre"/"na", and "hosti" added to the trailing
 servings-noun alternation. No routing, no package-size, no price, no
 recipe-scaling, no session state - see app/ingredients.py's own V2.28c
 docstring note for the exact corpus evidence behind each addition.
+
+V2.30j (TestEnglishServingsSupport) extends the same file with the
+English mirror of this grammar ("for"/"about"/"approx"/"approximately"
++ "people"/"person(s)"/"guest(s)"/"serving(s)") - same strictness, same
+collision protections, see app/ingredients.py's V2.30j docstring note.
 """
 import sys
 from pathlib import Path
@@ -167,6 +172,66 @@ class TestResultCountStockOwnershipCollisionProtection:
     def test_stock_count_phrase(self):
         assert extract_requested_servings("máte 6 kusov skladom?") is None
         assert extract_requested_servings("máte 6 balení?") is None
+
+
+class TestEnglishServingsSupport:
+    """V2.30j - English mirrors the Slovak grammar exactly: a noun must
+    follow the number ("for 6 people"/"for 6 servings"), same strictness
+    as "pre 6 ludi" - bare "for 6" alone stays unmatched by the strict
+    extractor, same as bare "pre 6" (both prefixes are too overloaded on
+    their own), and only extract_requested_servings_lenient's follow-up-
+    only fallback accepts the bare form."""
+
+    def test_for_people(self):
+        assert extract_requested_servings("for 6 people") == 6
+
+    def test_for_person_singular(self):
+        assert extract_requested_servings("for 1 person") == 1
+
+    def test_for_servings(self):
+        assert extract_requested_servings("for 6 servings") == 6
+
+    def test_for_guests(self):
+        assert extract_requested_servings("for 6 guests") == 6
+
+    def test_about_servings(self):
+        assert extract_requested_servings("about 6 servings") == 6
+
+    def test_approx_and_approximately(self):
+        assert extract_requested_servings("approx 6 servings") == 6
+        assert extract_requested_servings("approximately 6 servings") == 6
+
+    def test_natural_sentence(self):
+        assert extract_requested_servings("I want to make Pad Thai for 6 people. What do I need?") == 6
+
+    def test_case_and_punctuation_resilience(self):
+        assert extract_requested_servings("FOR 6 PEOPLE") == 6
+        assert extract_requested_servings("For 6 servings.") == 6
+        assert extract_requested_servings("For 6 guests?") == 6
+
+    def test_out_of_range_still_ignored(self):
+        assert extract_requested_servings("for 999 people") is None
+
+    def test_bare_for_n_rejected_by_strict_extractor(self):
+        # Mirrors TestStandaloneNumericStillRejected / bare "pre 6" - "for"
+        # alone is too overloaded (price, duration, anything) to trust.
+        assert extract_requested_servings("Pad Thai for 6. What do I need?") is None
+
+    def test_bare_for_n_accepted_by_lenient_extractor(self):
+        # Mirrors the existing bare "pre 8" follow-up fallback.
+        assert extract_requested_servings_lenient("for 6") == 6
+
+    def test_price_collision_protection(self):
+        assert extract_requested_servings("for 6 eur") is None
+
+    def test_package_size_collision_protection(self):
+        assert extract_requested_servings("for 6 kg") is None
+        assert extract_requested_servings("about 5 l") is None
+
+    def test_skip_logic_still_not_broadened(self):
+        # Mirrors TestIntentionallyNotBroadened - no "skip an arbitrary
+        # word between prefix and number" grammar in English either.
+        assert extract_requested_servings("for the family of 6 people") is None
 
     def test_ownership_phrase(self):
         assert extract_requested_servings("mám doma 6 balení nori") is None

@@ -234,7 +234,9 @@ def convert_to_base_unit(quantity: float, unit: str) -> tuple[float, str] | None
 
 
 _SERVINGS_PATTERN = re.compile(
-    r"\b(?:pre|na|asi|cca)\s+(\d{1,2})\s*(?:osob|osoby|osobu|ludi|ludia|luda|porci|porcie|porcii|hosti)\b",
+    r"\b(?:pre|na|asi|cca|for|about|approx|approximately)\s+(\d{1,2})\s*"
+    r"(?:osob|osoby|osobu|ludi|ludia|luda|porci|porcie|porcii|hosti|"
+    r"people|persons?|guests?|servings?)\b",
     re.IGNORECASE,
 )
 
@@ -257,7 +259,15 @@ def extract_requested_servings(message: str) -> int | None:
     "okolo" (278 unrelated hits in tests/mobile_ux_out_of_domain_3000.jsonl,
     none quantity-related - no evidence), and no bare "<prefix> <word> <N>"
     skip-logic (e.g. "pre rodinu 6 ludi") - that is a grammar change, not a
-    token addition, and stays out of scope here."""
+    token addition, and stays out of scope here.
+
+    V2.30j - English prefixes ("for"/"about"/"approx"/"approximately")
+    and nouns ("people"/"person(s)"/"guest(s)"/"serving(s)") added as the
+    same kind of token alternation, same strictness: a noun must follow
+    immediately, exactly mirroring why bare "pre 8" stays unmatched here
+    (both "pre" and "for" are too overloaded on their own - could be a
+    price, a duration, anything - see extract_requested_servings_lenient's
+    docstring, which is why that bare fallback stays follow-up-only)."""
     normalized = normalize(message)
     match = _SERVINGS_PATTERN.search(normalized)
     if not match:
@@ -266,16 +276,17 @@ def extract_requested_servings(message: str) -> int | None:
     return value if 1 <= value <= 20 else None
 
 
-_SERVINGS_PATTERN_BARE = re.compile(r"\b(?:pre|na)\s+(\d{1,2})\b", re.IGNORECASE)
+_SERVINGS_PATTERN_BARE = re.compile(r"\b(?:pre|na|for)\s+(\d{1,2})\b", re.IGNORECASE)
 
 
 def extract_requested_servings_lenient(message: str) -> int | None:
-    """Bare "pre 8" (no trailing "ľudí"/"osôb") - Section 17's "nakoniec
-    pre 8" follow-up. Only safe to use once the caller already knows the
-    conversation is an active-recipe continuation (app.recipe_shopping.
-    resolve_recipe_followup) - outside that context "pre 8" is too
-    ambiguous (could mean a package count, a price, anything) to treat as
-    servings, which is why extract_requested_servings() stays strict."""
+    """Bare "pre 8"/"for 8" (no trailing "ľudí"/"osôb"/"people") -
+    Section 17's "nakoniec pre 8" follow-up. Only safe to use once the
+    caller already knows the conversation is an active-recipe
+    continuation (app.recipe_shopping.resolve_recipe_followup) - outside
+    that context "pre 8"/"for 8" is too ambiguous (could mean a package
+    count, a price, anything) to treat as servings, which is why
+    extract_requested_servings() stays strict."""
     servings = extract_requested_servings(message)
     if servings is not None:
         return servings
