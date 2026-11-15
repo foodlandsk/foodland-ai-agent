@@ -9703,7 +9703,7 @@ def _grounded_quantities_sentence(plan: "_RecipeShoppingPlan | None", lang: str 
     if not grounded:
         return ""
     items = ", ".join(
-        recipe_graph_index.ingredient_concepts[ing.ingredient_concept_id].display_name + _quantity_suffix(ing)
+        recipe_graph_index.ingredient_concepts[ing.ingredient_concept_id].display_name + _quantity_suffix(ing, lang)
         for ing in grounded
         if ing.ingredient_concept_id in recipe_graph_index.ingredient_concepts
     )

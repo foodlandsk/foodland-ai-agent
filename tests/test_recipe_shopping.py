@@ -23,10 +23,12 @@ from app.recipe_shopping import (
     RECIPE_FOLLOWUP_PLAN_UPDATE,
     STATUS_ALREADY_SATISFIED,
     STATUS_AVAILABLE,
+    PlanIngredient,
     RecipeFollowupResult,
     build_recipe_shopping_plan,
     compose_recipe_followup_answer,
     package_count_for,
+    quantity_suffix,
     scale_plan_quantities,
     summarize_plan,
 )
@@ -185,12 +187,12 @@ class TestFollowupAnswerQuantitySuffix:
     def test_grounded_ingredient_gets_quantity_suffix_sk(self):
         _, result = self._plan_update_result("pad_thai", servings=6)
         answer = compose_recipe_followup_answer(result, GRAPH, {}, lang="sk")
-        assert "rezance (750 g)" in answer  # 250 * 6 / 2
+        assert "rezance (750 g, 2 balíčky)" in answer  # 250 * 6 / 2
 
     def test_grounded_ingredient_gets_quantity_suffix_en(self):
         _, result = self._plan_update_result("pad_thai", servings=6)
         answer = compose_recipe_followup_answer(result, GRAPH, {}, lang="en")
-        assert "(750 g)" in answer
+        assert "(750 g, 2 packs)" in answer
 
     def test_unapproved_ingredient_gets_no_suffix(self):
         plan, result = self._plan_update_result("pad_thai", servings=6)
@@ -207,7 +209,7 @@ class TestFollowupAnswerQuantitySuffix:
     def test_no_requested_servings_uses_base_quantity(self):
         _, result = self._plan_update_result("pad_thai", servings=None)
         answer = compose_recipe_followup_answer(result, GRAPH, {}, lang="sk")
-        assert "(250 g)" in answer
+        assert "(250 g, 1 balíčky)" in answer
 
     def test_non_pilot_dish_text_has_no_quantity_suffix_at_all(self):
         _, result = self._plan_update_result("kung_pao", servings=6)
@@ -339,6 +341,61 @@ class TestPackageCount:
         assert package_count_for(required, package) is None
 
 
+class TestSelectedPackageCountOnRealPlan:
+    """V2.30i (Customer-Facing Quantity Exposure, Phase 4) -
+    selected_package_count is computed against selected_product_id's own
+    package, independent of (and may differ from) the best-fit
+    package_count already proven by TestSummarizePlan."""
+
+    def test_grounded_pilot_ingredient_exposes_selected_package_count(self):
+        plan = build_recipe_shopping_plan(
+            GRAPH, "pad_thai", m.products, m.product_taxonomy_index, m.normalized_product_index, servings=6,
+        )
+        rice_noodles = next(ing for ing in plan.ingredients if ing.ingredient_concept_id == "rice_noodles")
+        assert rice_noodles.selected_package_count == 2
+
+    def test_culinary_unit_ingredient_has_no_selected_package_count(self):
+        plan = build_recipe_shopping_plan(GRAPH, "pad_thai", m.products, m.product_taxonomy_index, m.normalized_product_index)
+        tamarind = next(ing for ing in plan.ingredients if ing.ingredient_concept_id == "tamarind_pasta")
+        assert tamarind.selected_package_count is None
+
+    def test_non_pilot_dish_has_no_selected_package_count(self):
+        plan = build_recipe_shopping_plan(GRAPH, "kung_pao", m.products, m.product_taxonomy_index, m.normalized_product_index)
+        assert all(ing.selected_package_count is None for ing in plan.ingredients)
+
+
+class TestQuantitySuffixPackageCount:
+    """V2.30i - quantity_suffix() surfaces selected_package_count (the
+    recommended product's own package), never the best-fit package_count
+    (which can legitimately name a different, unrecommended product -
+    see best_fit_package_count()'s docstring in app.recipe_shopping)."""
+
+    def _ingredient(self, package_count, selected_package_count):
+        quantity = ParsedQuantity(quantity=750.0, unit="g", is_numeric=True, raw_text="750 g")
+        return PlanIngredient(
+            ingredient_concept_id="x", raw_text="x", role="MAIN", requirement="REQUIRED", status=STATUS_AVAILABLE,
+            quantity=quantity, package_count=package_count, selected_package_count=selected_package_count,
+        )
+
+    def test_uses_selected_package_count_not_best_fit_package_count(self):
+        # best-fit says 5 (computed against a different candidate), the
+        # recommended product itself only needs 2 - the customer-facing
+        # text must say 2, never 5.
+        ing = self._ingredient(package_count=5, selected_package_count=2)
+        assert quantity_suffix(ing) == " (750 g, 2 balíčky)"
+
+    def test_omits_package_count_when_selected_product_lacks_one(self):
+        # best-fit still resolved (some other candidate has a structured
+        # package), but the recommended product itself doesn't - no count
+        # is shown rather than fabricating/borrowing the other one's.
+        ing = self._ingredient(package_count=3, selected_package_count=None)
+        assert quantity_suffix(ing) == " (750 g)"
+
+    def test_en_uses_packs_word(self):
+        ing = self._ingredient(package_count=None, selected_package_count=1)
+        assert quantity_suffix(ing, lang="en") == " (750 g, 1 packs)"
+
+
 class _FakeRequest:
     class client:
         host = "127.0.0.1"
@@ -420,13 +477,13 @@ class TestPrimaryTurnQuantitySentence:
     def test_grounded_plan_appends_exact_amounts_sentence_sk(self):
         plan = build_recipe_shopping_plan(GRAPH, "pad_thai", m.products, m.product_taxonomy_index, m.normalized_product_index, servings=6)
         answer = m.recipe_products_answer("pad_thai", recipes=[], lang="sk", plan=plan)
-        assert answer.endswith("Presné množstvá: ryzove rezance (750 g), tamarind pasta (9 PL), rybacia omacka (6 PL).")
+        assert answer.endswith("Presné množstvá: ryzove rezance (750 g, 2 balíčky), tamarind pasta (9 PL), rybacia omacka (6 PL).")
 
     def test_grounded_plan_appends_exact_amounts_sentence_en(self):
         plan = build_recipe_shopping_plan(GRAPH, "pad_thai", m.products, m.product_taxonomy_index, m.normalized_product_index, servings=6)
         answer = m.recipe_products_answer("pad_thai", recipes=[], lang="en", plan=plan)
         assert "Exact amounts: " in answer
-        assert "(750 g)" in answer
+        assert "(750 g, 2 packs)" in answer
 
     def test_non_pilot_plan_appends_nothing(self):
         plan = build_recipe_shopping_plan(GRAPH, "kung_pao", m.products, m.product_taxonomy_index, m.normalized_product_index)
@@ -437,7 +494,7 @@ class TestPrimaryTurnQuantitySentence:
     def test_chat_level_pad_thai_primary_answer_contains_quantities(self):
         cr = m.ChatRequest(message="Chcem robit Pad Thai pre 6. Co potrebujem?", session_id="v230h-t-1", limit=8)
         response = m.chat(cr, _FakeRequest())
-        assert "(750 g)" in response.get("answer", "")
+        assert "(750 g, 2 balíčky)" in response.get("answer", "")
 
     def test_chat_level_kung_pao_primary_answer_unaffected(self):
         cr = m.ChatRequest(message="recept na kung pao, co potrebujem", session_id="v230h-t-2", limit=8)

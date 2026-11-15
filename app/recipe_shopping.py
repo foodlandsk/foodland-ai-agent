@@ -60,6 +60,7 @@ class PlanIngredient:
     confidence: str = "UNKNOWN"
     quantity: ParsedQuantity | None = None
     package_count: int | None = None
+    selected_package_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ def build_recipe_shopping_plan(
         # behaved before this sprint - no fabrication, no inference.
         parsed_quantity = None
         package_count = None
+        selected_package_count = None
         approved_quantity = get_approved_ingredient_quantity(dish_id, recipe_ingredient.ingredient_concept_id)
         if approved_quantity is not None and base_servings is not None:
             # Section 21 - no requested servings yet this turn -> retain the
@@ -156,6 +158,20 @@ def build_recipe_shopping_plan(
             # whenever no candidate has a safe mass/volume, structured
             # package size).
             package_count = best_fit_package_count(parsed_quantity, candidate_products)
+            # V2.30i - unlike package_count (best-fit across ALL candidates,
+            # Section 29 above), selected_package_count is computed only
+            # against selected_product_id's own package - the specific
+            # product the customer sees recommended right next to this
+            # number (Section 21/26/27/28/29 still apply: None whenever
+            # selected_product_id lacks a safe, structured package size).
+            # This is the number customer-facing text (Section 77/78,
+            # app.main) is allowed to surface - package_count itself never
+            # is, since it can legitimately diverge from whatever product
+            # is actually recommended.
+            if selected_product_id is not None and selected_product_id in normalized_index:
+                selected_package_count = package_count_for(parsed_quantity, normalized_index[selected_product_id])
+            else:
+                selected_package_count = None
 
         plan_ingredients.append(
             PlanIngredient(
@@ -169,6 +185,7 @@ def build_recipe_shopping_plan(
                 confidence=resolution.confidence,
                 quantity=parsed_quantity,
                 package_count=package_count,
+                selected_package_count=selected_package_count,
             )
         )
 
@@ -251,6 +268,7 @@ def _replace_quantity(ingredient: PlanIngredient, quantity: ParsedQuantity) -> P
         confidence=ingredient.confidence,
         quantity=quantity,
         package_count=ingredient.package_count,
+        selected_package_count=ingredient.selected_package_count,
     )
 
 
@@ -612,19 +630,33 @@ def resolve_recipe_followup(
     return None
 
 
-def quantity_suffix(ingredient: PlanIngredient) -> str:
-    """V2.30g/h (Customer-Facing Quantity Exposure, Phases 2/3) -
+def quantity_suffix(ingredient: PlanIngredient, lang: str = "sk") -> str:
+    """V2.30g/h/i (Customer-Facing Quantity Exposure, Phases 2/3/4) -
     " (750 g)" for a grounded, numeric quantity (V2.30c/e), "" otherwise.
     Units are shown exactly as stored (g/ml/kg/l or a culinary
     abbreviation like "PL") - never translated or converted.
-    package_count is deliberately not mentioned here (a separate, later
-    decision - see the V2.30g/h scoping proposals). Public (no leading
-    underscore) because app.main's primary-turn answer (V2.30h) reuses
-    it too, not just this module's own follow-up composer."""
+
+    V2.30i - when selected_package_count is also known (computed against
+    selected_product_id's OWN package, never the best-fit package_count,
+    which can legitimately name a different product - see
+    best_fit_package_count()'s docstring), appends it inside the same
+    parens, e.g. " (750 g, 2 balíčky)" / " (750 g, 2 packs)". Omitted
+    whenever selected_package_count is None (no safe, structured package
+    size on the recommended product), same fail-closed posture as the
+    quantity itself.
+
+    Public (no leading underscore) because app.main's primary-turn answer
+    (V2.30h) reuses it too, not just this module's own follow-up
+    composer."""
     quantity = ingredient.quantity
     if quantity is None or not quantity.is_numeric:
         return ""
-    return f" ({quantity.quantity:g} {quantity.unit})"
+    text = f"{quantity.quantity:g} {quantity.unit}"
+    count = ingredient.selected_package_count
+    if count is not None:
+        word = "packs" if lang == "en" else "balíčky"
+        text += f", {count} {word}"
+    return f" ({text})"
 
 
 def compose_recipe_followup_answer(
@@ -667,14 +699,14 @@ def compose_recipe_followup_answer(
             if not remaining:
                 return f"You already have everything needed for {dish_title}{servings_note}."
             return f"For {dish_title}{servings_note} you still need: " + ", ".join(
-                graph.ingredient_concepts[i.ingredient_concept_id].display_name + quantity_suffix(i) for i in remaining
+                graph.ingredient_concepts[i.ingredient_concept_id].display_name + quantity_suffix(i, lang) for i in remaining
             ) + "."
         if not remaining:
             return f"Na {dish_title}{servings_note} už máte všetko potrebné." + (
                 f" Už vybraté: {', '.join(graph.ingredient_concepts[i.ingredient_concept_id].display_name for i in satisfied)}." if satisfied else ""
             )
         return f"Na {dish_title}{servings_note} ešte potrebujete: " + ", ".join(
-            graph.ingredient_concepts[i.ingredient_concept_id].display_name + quantity_suffix(i) for i in remaining
+            graph.ingredient_concepts[i.ingredient_concept_id].display_name + quantity_suffix(i, lang) for i in remaining
         ) + "."
 
     return "" if lang == "en" else ""
