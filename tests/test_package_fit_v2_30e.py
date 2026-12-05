@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT))
 os.environ.setdefault("RATE_LIMIT_PER_MINUTE", "100000")
 
 import app.main as m  # noqa: E402
-from app.ingredients import ParsedQuantity  # noqa: E402
+from app.ingredients import ParsedQuantity, convert_to_base_unit  # noqa: E402
 from app.product_normalizer import PackageSize  # noqa: E402
 from app.recipe_graph import resolve_ingredient_products  # noqa: E402
 from app.recipe_shopping import best_fit_package_count, build_recipe_shopping_plan  # noqa: E402
@@ -127,6 +127,66 @@ class TestBestFitSelectionSynthetic:
         assert best_fit_package_count(required, [second, first]) == 1
 
 
+def _first_match(concept_id):
+    resolution = resolve_ingredient_products(
+        m.recipe_graph_index, concept_id, m.products, m.product_taxonomy_index, m.normalized_product_index,
+    )
+    return resolution.matching_product_ids[0] if resolution.matching_product_ids else None
+
+
+def _cheapest_coverer(ing):
+    """Independent (non-tautological) recomputation of V2.30k's rule: the
+    candidate with the lowest effective_price * ceil(required/package),
+    ties toward fewer packages. Deliberately does NOT call
+    best_value_product_id() - it re-derives the answer from raw catalog
+    prices, so this test would catch a behaviour change in that helper
+    rather than mirroring it."""
+    prices = {product.id: product.effective_price for product in m.products}
+    best_key, best_id = None, None
+    for pid in ing.candidate_product_ids:
+        normalized = m.normalized_product_index.get(pid)
+        if normalized is None:
+            continue
+        size = normalized.package_size
+        if not size.is_structured:
+            continue
+        required_base = convert_to_base_unit(ing.quantity.quantity, ing.quantity.unit)
+        package_base = convert_to_base_unit(size.value, size.unit)
+        if required_base is None or package_base is None or required_base[1] != package_base[1]:
+            continue
+        price = prices.get(pid)
+        if price is None or price <= 0:
+            continue
+        count = ceil(required_base[0] / package_base[0])
+        key = (price * count, count, count * package_base[0])
+        if best_key is None or key < best_key:
+            best_key, best_id = key, pid
+    return best_id
+
+
+def _assert_selection_contract(plan):
+    """The V2.30k contract, asserted per row:
+      - a row with no grounded quantity (or a culinary/count unit, or no
+        priced+sized candidate) keeps plain first-match resolution;
+      - a row with a grounded, convertible quantity is the cheapest
+        candidate that covers it.
+    Before V2.30k the first clause held for EVERY row; V2.30e's original
+    "selection never moves at all" assertion is what this replaces."""
+    for ing in plan.ingredients:
+        first = _first_match(ing.ingredient_concept_id)
+        cheapest = _cheapest_coverer(ing) if ing.quantity is not None else None
+        if cheapest is None:
+            assert ing.selected_product_id == first, (
+                f"{ing.ingredient_concept_id}: ungrounded row must keep first-match "
+                f"{first}, got {ing.selected_product_id}"
+            )
+        else:
+            assert ing.selected_product_id == cheapest, (
+                f"{ing.ingredient_concept_id}: grounded row must pick cheapest coverer "
+                f"{cheapest}, got {ing.selected_product_id}"
+            )
+
+
 class TestSushiPackageCountFixedForReal:
     """The actual V2.30d-identified case: sushi_rice/rice_vinegar always
     resolving package_count=1 off a 20 kg/20 L candidate."""
@@ -155,17 +215,32 @@ class TestSushiPackageCountFixedForReal:
             counts.append(ing.package_count)
         assert counts[-1] > counts[0]
 
-    def test_selected_product_id_unchanged_by_the_fix(self):
-        # The customer-facing recommendation must be identical to what
-        # plain first-match resolution would produce on its own - the fix
-        # only touches the internal package_count number.
+    def test_selection_follows_v2_30k_contract(self):
+        # V2.30e asserted here that selected_product_id never moved at all
+        # (its package_count fix was deliberately internal-only). V2.30k
+        # intentionally changes that for grounded rows: sushi_rice and
+        # rice_vinegar now recommend the cheapest covering package instead
+        # of first-match's 20 kg sack / 20 L drum. Every ungrounded sushi
+        # row (wasabi, nori, pickled ginger, soy sauce) stays untouched.
+        _assert_selection_contract(self._plan(6))
+
+    def test_grounded_sushi_rows_no_longer_recommend_bulk_catering_packs(self):
         plan = self._plan(6)
-        for ing in plan.ingredients:
-            resolution = resolve_ingredient_products(
-                m.recipe_graph_index, ing.ingredient_concept_id, m.products, m.product_taxonomy_index, m.normalized_product_index,
-            )
-            expected_selected = resolution.matching_product_ids[0] if resolution.matching_product_ids else None
-            assert ing.selected_product_id == expected_selected
+        rice = next(i for i in plan.ingredients if i.ingredient_concept_id == "sushi_rice")
+        vinegar = next(i for i in plan.ingredients if i.ingredient_concept_id == "rice_vinegar")
+        assert rice.selected_product_id != "FL_1081", "must not recommend the 20 kg sack for 1200 g"
+        assert vinegar.selected_product_id != "FL_1346", "must not recommend the 20 L drum for 240 ml"
+        prices = {product.id: product.effective_price for product in m.products}
+        # The point of the sprint: these two rows cost EUR 99.36 before.
+        assert prices[rice.selected_product_id] * rice.selected_package_count < 20.0
+        assert prices[vinegar.selected_product_id] * vinegar.selected_package_count < 20.0
+
+    def test_ungrounded_sushi_rows_keep_first_match(self):
+        plan = self._plan(6)
+        ungrounded = [i for i in plan.ingredients if i.quantity is None]
+        assert ungrounded, "sushi must still have ungrounded rows for this to be a real check"
+        for ing in ungrounded:
+            assert ing.selected_product_id == _first_match(ing.ingredient_concept_id)
 
 
 class TestNonPilotAndNonSushiRegression:
@@ -176,17 +251,26 @@ class TestNonPilotAndNonSushiRegression:
     support, and selected_product_id must never move."""
 
     @pytest.mark.parametrize("dish_id", ["pad_thai", "tom_kha", "tom_yum", "kimchi_ramen"])
-    def test_selected_product_id_unchanged_across_other_pilot_dishes(self, dish_id):
+    def test_selection_follows_v2_30k_contract_across_other_pilot_dishes(self, dish_id):
+        plan = build_recipe_shopping_plan(
+            m.recipe_graph_index, dish_id, m.products, m.product_taxonomy_index, m.normalized_product_index,
+            servings=6,
+        )
+        _assert_selection_contract(plan)
+
+    @pytest.mark.parametrize("dish_id", ["pad_thai", "tom_kha", "tom_yum", "kimchi_ramen"])
+    def test_culinary_unit_rows_keep_first_match_selection(self, dish_id):
+        # The 12 culinary/count-unit approved rows across the pilot have no
+        # convertible quantity, so V2.30k must leave their product alone -
+        # the containment guarantee that keeps this sprint narrow.
         plan = build_recipe_shopping_plan(
             m.recipe_graph_index, dish_id, m.products, m.product_taxonomy_index, m.normalized_product_index,
             servings=6,
         )
         for ing in plan.ingredients:
-            resolution = resolve_ingredient_products(
-                m.recipe_graph_index, ing.ingredient_concept_id, m.products, m.product_taxonomy_index, m.normalized_product_index,
-            )
-            expected_selected = resolution.matching_product_ids[0] if resolution.matching_product_ids else None
-            assert ing.selected_product_id == expected_selected
+            if ing.package_count is not None:
+                continue
+            assert ing.selected_product_id == _first_match(ing.ingredient_concept_id)
 
     @pytest.mark.parametrize("dish_id", ["pad_thai", "tom_kha", "tom_yum", "kimchi_ramen"])
     def test_culinary_unit_rows_still_never_get_a_package_count(self, dish_id):

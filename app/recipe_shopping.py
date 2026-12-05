@@ -99,6 +99,11 @@ def build_recipe_shopping_plan(
 
     base_servings = get_base_servings(dish_id)
 
+    # V2.30k - effective_price per candidate, built once for
+    # best_value_product_id() below. Read-only view of the same `products`
+    # list already passed in; no price filtering, no ranking signal.
+    price_by_id: dict[str, float | None] = {product.id: product.effective_price for product in products}
+
     plan_ingredients: list[PlanIngredient] = []
     for recipe_ingredient in recipe_ingredients:
         resolution = resolve_ingredient_products(
@@ -157,6 +162,24 @@ def build_recipe_shopping_plan(
             # package_count number (Section 26/27/28/29 still apply: None
             # whenever no candidate has a safe mass/volume, structured
             # package size).
+            # V2.30k - this row has a real, grounded, scaled quantity, so
+            # "which package should we actually recommend?" has a defined
+            # answer: the cheapest candidate that covers it. Without this,
+            # selected_product_id stayed plain first-match resolution order,
+            # which for sushi meant recommending a EUR 55.93 20 kg catering
+            # sack for 1200 g of rice and a EUR 43.43 20 L drum for 240 ml of
+            # vinegar (V2.30f, section R - 8.4x overspend on that basket).
+            # Strictly bounded: only rows that reach this block at all (dish
+            # APPROVED + ingredient APPROVED + base_servings known) can move,
+            # the choice is made only among this ingredient's OWN already-
+            # resolved candidates, and None leaves the existing selection
+            # untouched - so every ungrounded row, every non-pilot dish and
+            # every culinary-unit row keeps today's product exactly.
+            better_product_id = best_value_product_id(
+                parsed_quantity, resolution.matching_product_ids, normalized_index, price_by_id,
+            )
+            if better_product_id is not None:
+                selected_product_id = better_product_id
             package_count = best_fit_package_count(parsed_quantity, candidate_products)
             # V2.30i - unlike package_count (best-fit across ALL candidates,
             # Section 29 above), selected_package_count is computed only
@@ -290,6 +313,64 @@ def package_count_for(required: ParsedQuantity, package: NormalizedProduct) -> i
     if required_unit_class != package_unit_class or package_value <= 0:
         return None
     return ceil(required_value / package_value)
+
+
+def best_value_product_id(
+    required: ParsedQuantity,
+    candidate_product_ids: list[str],
+    normalized_index: dict[str, NormalizedProduct],
+    price_by_id: dict[str, float | None],
+) -> str | None:
+    """V2.30k - among the candidates ALREADY resolved for this ingredient
+    (the same candidate list, in its existing order - never a broader
+    search, never a re-ranking of anything else), returns the id of the
+    one that costs LEAST to actually cover `required`:
+
+        total_cost = effective_price * package_count_for(required, product)
+
+    Returns None whenever no candidate has BOTH a usable structured,
+    unit-compatible package size AND a known price - the caller then
+    keeps its existing first-match selection completely unchanged
+    (fail-closed, exactly like quantity/package_count themselves).
+
+    Why cost and not purchased volume: best_fit_package_count() minimizes
+    the AMOUNT bought, which is the right basis for an internal package
+    count but the wrong basis for a recommendation - for tom_kha's
+    1200 ml of coconut milk, 3 x 400 ml buys exactly 1200 ml yet costs
+    EUR 8.13, while 2 x 1000 ml buys 2000 ml and costs EUR 7.88, so the
+    volume-optimal package is the more expensive basket (V2.30f, section
+    R). The customer cares what the basket costs, so this ranks on cost
+    and leaves best_fit_package_count() untouched for its own purpose.
+    (On the real catalog this row actually resolves to a third candidate
+    again - 3 x 500 ml at EUR 5.55 - which neither of those two numbers
+    would have found; the pair above is just the clearest illustration
+    that cost and purchased volume disagree.)
+
+    Ties on total cost break toward FEWER packages, then toward LESS
+    total amount purchased, then toward the candidate's existing
+    position - all deterministic, no catalog order dependence beyond the
+    resolution order the caller already produced.
+    """
+    best_key: tuple[float, int, float] | None = None
+    best_id: str | None = None
+    for product_id in candidate_product_ids:
+        product = normalized_index.get(product_id)
+        if product is None:
+            continue
+        count = package_count_for(required, product)
+        if count is None:
+            continue
+        price = price_by_id.get(product_id)
+        if price is None or price <= 0:
+            continue
+        package_base = convert_to_base_unit(product.package_size.value, product.package_size.unit)
+        if package_base is None:
+            continue
+        key = (price * count, count, count * package_base[0])
+        if best_key is None or key < best_key:
+            best_key = key
+            best_id = product_id
+    return best_id
 
 
 def best_fit_package_count(required: ParsedQuantity, candidate_products: list[NormalizedProduct]) -> int | None:

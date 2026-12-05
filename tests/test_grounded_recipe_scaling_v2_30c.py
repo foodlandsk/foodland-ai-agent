@@ -365,18 +365,25 @@ class TestGroundedScalingTomKha:
         # Section 55 - real approved VOLUME (ml) quantity + real candidate
         # product with a structured ml package size.
         #
-        # V2.30e - package_count is now the BEST FIT across all of this
+        # V2.30e - package_count is the BEST FIT across all of this
         # ingredient's real candidates (minimizing total ml purchased),
-        # not necessarily selected_product_id's own package: among the 8
-        # real coconut_milk candidates, a 400 ml AROY-D product gives an
-        # EXACT 1600 ml / 400 ml = 4 with zero waste, beating the
-        # selected/recommended 1000 ml product's 1600/1000 -> ceil = 2
-        # (which would leave 400 ml of waste). selected_product_id itself
-        # is untouched - only the internal package_count number changed.
+        # not necessarily selected_product_id's own package.
+        #
+        # V2.30k - selected_product_id is no longer plain first-match
+        # either: for a row with a grounded quantity it is now the
+        # CHEAPEST candidate that covers the requirement. For 1600 ml of
+        # coconut milk that is FL_3071 (AROY-D 500 ml, 4 x EUR 1.85 =
+        # EUR 7.40), which beats the old first-match FL_10217 (BAMBOO
+        # TREE 1000 ml, 2 x EUR 3.94 = EUR 7.88). This row is the useful
+        # case where the two numbers now agree: the cheapest coverer is
+        # also an exact 4-pack fit, so selected_package_count ==
+        # package_count == 4 here (they are still free to diverge - see
+        # test_recipe_shopping.py's
+        # test_uses_selected_package_count_not_best_fit_package_count).
         ing = self._coconut_milk(8)  # 1600 ml
         selected_product = m.normalized_product_index[ing.selected_product_id]
-        assert ing.selected_product_id == "FL_10217"  # recommendation unchanged
-        assert package_count_for(ing.quantity, selected_product) == 2  # old (pre-V2.30e) number
+        assert ing.selected_product_id == "FL_3071"  # V2.30k cheapest coverer
+        assert package_count_for(ing.quantity, selected_product) == 4
 
         candidates = [m.normalized_product_index[pid] for pid in ing.candidate_product_ids if pid in m.normalized_product_index]
         expected = best_fit_package_count(ing.quantity, candidates)
