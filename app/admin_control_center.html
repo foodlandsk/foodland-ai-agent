@@ -1,0 +1,1340 @@
+<!doctype html>
+<html lang="sk">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Foodland AI Control Center</title>
+    <!--
+      V2.31b - Foodland AI Control Center (docs/v2_31/V2_31_DASHBOARD_ARCHITECTURE.md).
+
+      Replaces nothing: app/admin_dashboard.html stays fully functional and
+      keeps every tool it had. This is the operational / business-
+      intelligence surface the V2.31 brief asks for, and it is built on one
+      rule that the previous dashboard broke (ROOT-01):
+
+          THE FILTER BAR IS THE SINGLE SOURCE OF TRUTH.
+
+      Changing any filter invalidates EVERY section's cache, not just the
+      visible one, and every response carries the window the server actually
+      used - which is rendered back into the header. An operator can always
+      see which interval and which traffic view the numbers in front of them
+      describe.
+    -->
+    <style>
+      :root {
+        --green: #299b5e;
+        --green-dark: #1f7a49;
+        --green-soft: #f2faf5;
+        --text: #1d2420;
+        --muted: #5d6b62;
+        --bg: #f5f7f4;
+        --panel: #ffffff;
+        --border: #dde6df;
+        --danger: #c0392b;
+        --danger-soft: #fdf1ef;
+        --warn: #b7791f;
+        --warn-soft: #fdf8ec;
+        --info: #2b6cb0;
+        --info-soft: #eef4fb;
+        --radius: 10px;
+      }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; }
+      body {
+        font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 14px;
+        line-height: 1.45;
+      }
+      a { color: var(--green-dark); }
+      code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+
+      /* ---------- gate ---------- */
+      #gate {
+        position: fixed; inset: 0; background: var(--bg);
+        display: none; align-items: center; justify-content: center; z-index: 50; padding: 24px;
+      }
+      body.locked #gate { display: flex; }
+      body.locked #shell { display: none; }
+      .gate-card {
+        background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+        padding: 28px; max-width: 420px; width: 100%;
+      }
+      .gate-card h1 { font-size: 18px; margin: 0 0 6px; }
+
+      /* ---------- shell ---------- */
+      #shell { display: grid; grid-template-columns: 232px 1fr; min-height: 100vh; }
+      aside {
+        background: var(--panel); border-right: 1px solid var(--border);
+        padding: 16px 0; position: sticky; top: 0; height: 100vh; overflow-y: auto;
+      }
+      .brand { padding: 0 18px 14px; font-weight: 700; font-size: 15px; }
+      .brand small { display: block; font-weight: 500; color: var(--muted); font-size: 11px; }
+      aside nav button {
+        display: block; width: 100%; text-align: left; background: transparent; border: 0;
+        padding: 9px 18px; font-size: 13px; color: var(--muted); cursor: pointer;
+        border-left: 3px solid transparent; font-family: inherit;
+      }
+      aside nav button:hover { background: var(--green-soft); }
+      aside nav button.active { color: var(--green-dark); border-left-color: var(--green); font-weight: 600; background: var(--green-soft); }
+      .nav-group { padding: 14px 18px 4px; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+
+      main { padding: 0 0 48px; min-width: 0; }
+
+      /* ---------- filter bar ---------- */
+      .filters {
+        background: var(--panel); border-bottom: 1px solid var(--border);
+        padding: 12px 24px; position: sticky; top: 0; z-index: 20;
+        display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap;
+      }
+      .field { display: flex; flex-direction: column; gap: 3px; }
+      .field label { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+      select, input[type="text"], input[type="date"], input[type="password"], textarea {
+        border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px;
+        font-size: 13px; background: #fff; color: var(--text); font-family: inherit;
+      }
+      button.btn {
+        border: 1px solid var(--green); background: var(--green); color: #fff;
+        border-radius: 6px; padding: 7px 14px; font-size: 13px; font-weight: 600;
+        cursor: pointer; font-family: inherit;
+      }
+      button.btn.ghost { background: #fff; color: var(--green-dark); }
+      button.btn:hover { background: var(--green-dark); border-color: var(--green-dark); }
+      button.btn.ghost:hover { background: var(--green-soft); }
+      button.btn:disabled { opacity: .5; cursor: not-allowed; }
+
+      .window-bar {
+        padding: 8px 24px; font-size: 12px; color: var(--muted);
+        background: var(--green-soft); border-bottom: 1px solid var(--border);
+      }
+      .window-bar strong { color: var(--text); }
+
+      /* ---------- content ---------- */
+      .section { display: none; padding: 20px 24px 0; }
+      .section.active { display: block; }
+      .section > h2 { font-size: 17px; margin: 0 0 4px; }
+      .section > p.lead { margin: 0 0 16px; color: var(--muted); font-size: 13px; max-width: 70ch; }
+
+      .card {
+        background: var(--panel); border: 1px solid var(--border);
+        border-radius: var(--radius); padding: 16px; margin-bottom: 16px;
+      }
+      .card h3 { font-size: 13px; margin: 0 0 10px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+
+      .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+      .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+      .kpi .value { font-size: 22px; font-weight: 700; }
+      .kpi .value.na { font-size: 14px; color: var(--muted); font-weight: 600; }
+      .kpi .label { font-size: 11px; color: var(--muted); margin-top: 2px; }
+      .kpi .denominator { font-size: 10px; color: var(--muted); margin-top: 4px; }
+      .kpi .delta { font-size: 11px; margin-top: 4px; }
+      .delta.up { color: var(--green-dark); }
+      .delta.down { color: var(--danger); }
+
+      table { width: 100%; border-collapse: collapse; font-size: 13px; }
+      .table-wrap { overflow-x: auto; }
+      th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+      th { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); white-space: nowrap; }
+      tbody tr:hover { background: var(--green-soft); }
+      td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+      .badge {
+        display: inline-block; padding: 2px 7px; border-radius: 999px;
+        font-size: 11px; font-weight: 600; border: 1px solid transparent; white-space: nowrap;
+      }
+      .badge.ok { background: var(--green-soft); color: var(--green-dark); border-color: #bfe3cd; }
+      .badge.bad { background: var(--danger-soft); color: var(--danger); border-color: #f2c9c2; }
+      .badge.warn { background: var(--warn-soft); color: var(--warn); border-color: #ecdcb5; }
+      .badge.info { background: var(--info-soft); color: var(--info); border-color: #cadcf1; }
+      .badge.muted { background: var(--bg); color: var(--muted); border-color: var(--border); }
+
+      .notice { border-radius: 8px; padding: 10px 12px; font-size: 12px; margin-bottom: 12px; border: 1px solid; }
+      .notice.warn { background: var(--warn-soft); border-color: #ecdcb5; color: #7a5410; }
+      .notice.bad { background: var(--danger-soft); border-color: #f2c9c2; color: #8c2d22; }
+      .notice.info { background: var(--info-soft); border-color: #cadcf1; color: #1f4e7a; }
+
+      .empty, .loading { padding: 22px; text-align: center; color: var(--muted); font-size: 13px; }
+      .spinner {
+        width: 16px; height: 16px; border: 2px solid var(--border); border-top-color: var(--green);
+        border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; vertical-align: -3px; margin-right: 6px;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+
+      details.row-detail summary { cursor: pointer; color: var(--green-dark); font-weight: 600; font-size: 12px; }
+      details.row-detail .detail-body { padding: 10px 0 2px; font-size: 13px; }
+      .answer-box {
+        background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+        padding: 10px; white-space: pre-wrap; margin: 6px 0 10px; font-size: 13px;
+      }
+      .kv { display: grid; grid-template-columns: minmax(130px, auto) 1fr; gap: 2px 12px; font-size: 12px; }
+      .kv dt { color: var(--muted); }
+      .kv dd { margin: 0; }
+
+      /* simple dependency-free bar chart */
+      .bars { display: flex; align-items: flex-end; gap: 3px; height: 120px; padding-top: 6px; }
+      .bars .bar { flex: 1 1 0; min-width: 3px; background: var(--green); border-radius: 2px 2px 0 0; position: relative; }
+      .bars .bar .seg-fail { position: absolute; left: 0; right: 0; bottom: 0; background: var(--danger); border-radius: 0 0 2px 2px; }
+      .bars-axis { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-top: 4px; }
+
+      .pager { display: flex; gap: 8px; align-items: center; justify-content: flex-end; padding-top: 10px; font-size: 12px; color: var(--muted); }
+
+      @media (max-width: 900px) {
+        #shell { grid-template-columns: 1fr; }
+        aside { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--border); }
+        aside nav { display: flex; overflow-x: auto; }
+        aside nav button { width: auto; white-space: nowrap; border-left: 0; border-bottom: 3px solid transparent; }
+        aside nav button.active { border-left: 0; border-bottom-color: var(--green); }
+        .nav-group { display: none; }
+        .filters { position: static; }
+        .section { padding: 16px 14px 0; }
+      }
+    </style>
+  </head>
+  <body class="locked">
+    <div id="gate">
+      <div class="gate-card">
+        <h1>Foodland AI Control Center</h1>
+        <p style="color:var(--muted);font-size:13px;margin:0 0 14px;">
+          Zadajte admin token. Všetky dáta sú chránené a viditeľné len pre administrátora.
+        </p>
+        <input type="password" id="tokenInput" placeholder="x-admin-token" style="width:100%;margin-bottom:10px;" />
+        <button class="btn" id="unlockBtn" type="button" style="width:100%;">Odomknúť</button>
+        <div id="gateError" style="color:var(--danger);font-size:12px;margin-top:10px;"></div>
+      </div>
+    </div>
+
+    <div id="shell">
+      <aside>
+        <div class="brand">Foodland AI<small>Control Center</small></div>
+        <nav id="nav">
+          <div class="nav-group">Prehľad</div>
+          <button data-section="overview" class="active">Executive Overview</button>
+          <button data-section="conversations">Customer Conversations</button>
+          <button data-section="quality">AI Quality Center</button>
+          <div class="nav-group">Obchod</div>
+          <button data-section="commerce">Commerce Intelligence</button>
+          <button data-section="demand">Product Demand</button>
+          <button data-section="recipes">Recipe Intelligence</button>
+          <div class="nav-group">Znalosti</div>
+          <button data-section="faq">FAQ &amp; Knowledge</button>
+          <button data-section="languages">Multilingual</button>
+          <button data-section="behavioral">Behavioral Intelligence</button>
+          <div class="nav-group">Prevádzka</div>
+          <button data-section="releases">Release Monitoring</button>
+          <button data-section="alerts">Alerts &amp; Opportunities</button>
+          <button data-section="exports">Reports &amp; Exports</button>
+          <button data-section="system">System Health</button>
+          <div class="nav-group">Nástroje</div>
+          <button data-section="tools">Admin Tools</button>
+        </nav>
+      </aside>
+
+      <main>
+        <div class="filters">
+          <div class="field">
+            <label for="fPeriod">Obdobie</label>
+            <select id="fPeriod">
+              <option value="24h">Posledných 24 hodín</option>
+              <option value="7d">Posledných 7 dní</option>
+              <option value="14d">Posledných 14 dní</option>
+              <option value="30d" selected>Posledných 30 dní</option>
+              <option value="60d">Posledných 60 dní</option>
+              <option value="90d">Posledných 90 dní</option>
+              <option value="all">Celá dostupná história</option>
+              <option value="custom">Vlastný rozsah</option>
+            </select>
+          </div>
+          <div class="field" id="customRange" hidden>
+            <label for="fStart">Od / Do</label>
+            <div style="display:flex;gap:6px;">
+              <input type="date" id="fStart" /><input type="date" id="fEnd" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="fView">Prevádzka</label>
+            <select id="fView">
+              <option value="customer" selected>Potvrdení zákazníci</option>
+              <option value="raw">Všetka prevádzka (raw)</option>
+              <option value="tests">Testovacia prevádzka</option>
+              <option value="unknown">Neznámy pôvod</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fLanguage">Jazyk</label>
+            <select id="fLanguage"><option value="">Všetky</option></select>
+          </div>
+          <div class="field">
+            <label for="fIntent">Intent</label>
+            <input type="text" id="fIntent" placeholder="napr. product_search" size="16" />
+          </div>
+          <div class="field">
+            <label for="fStatus">Stav odpovede</label>
+            <select id="fStatus">
+              <option value="">Všetky</option>
+              <option value="answered">S výsledkom</option>
+              <option value="no_result">Bez výsledku</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fQuery">Hľadať v otázke</label>
+            <input type="text" id="fQuery" placeholder="text otázky" size="18" />
+          </div>
+          <button class="btn" id="applyBtn" type="button">Použiť</button>
+          <button class="btn ghost" id="lockBtn" type="button">Zamknúť</button>
+        </div>
+
+        <div class="window-bar" id="windowBar">Načítavam…</div>
+        <div id="globalError" style="padding:0 24px;"></div>
+
+        <section class="section active" id="s-overview">
+          <h2>Executive Overview</h2>
+          <p class="lead">
+            Prevádzkový prehľad za zvolené obdobie. Každý podiel zobrazuje aj svojho menovateľa;
+            metrika, ktorú sa v tejto verzii nedá zmerať, sa zobrazuje ako <em>nedostupná</em>, nie ako nula.
+          </p>
+          <div id="overviewBody"></div>
+        </section>
+
+        <section class="section" id="s-conversations">
+          <h2>Customer Conversations</h2>
+          <p class="lead">
+            Jednotlivé zákaznícke otázky spolu so skutočnou odpoveďou, ktorú zákazník videl.
+            Otázka bez zaznamenanej odpovede je označená ako <strong>neuložená</strong> - odpoveď sa nikdy nedopĺňa spätne.
+          </p>
+          <div id="conversationsBody"></div>
+        </section>
+
+        <section class="section" id="s-quality">
+          <h2>AI Quality Center</h2>
+          <p class="lead">
+            Automatické signály a ľudské hodnotenia sú oddelené a nikdy sa nesčítavajú.
+            Zaznamenanie hodnotenia nikdy nemení produkčnú AI, katalóg ani znalostnú bázu.
+          </p>
+          <div id="qualityBody"></div>
+        </section>
+
+        <section class="section" id="s-commerce">
+          <h2>Commerce Intelligence</h2>
+          <p class="lead">
+            Pokusy o pridanie do košíka a potvrdené pridania sú rozlíšené. Tržby a dokončené objednávky
+            sa nezobrazujú - v tejto službe neexistuje overená integrácia nákupu.
+          </p>
+          <div id="commerceBody"></div>
+        </section>
+
+        <section class="section" id="s-demand">
+          <h2>Product Demand</h2>
+          <p class="lead">
+            Neúspešné otázky klasifikované proti dôkazom z katalógu. Produkt sa označí za chýbajúci iba vtedy,
+            keď ho katalóg skutočne neobsahuje - nie preto, že vyhľadávanie nič nenašlo.
+          </p>
+          <div id="demandBody"></div>
+        </section>
+
+        <section class="section" id="s-recipes">
+          <h2>Recipe Intelligence</h2>
+          <p class="lead">Dopyt po receptoch, nákupné zoznamy a stav riešenia receptových plánov.</p>
+          <div id="recipesBody"></div>
+        </section>
+
+        <section class="section" id="s-faq">
+          <h2>FAQ &amp; Knowledge</h2>
+          <p class="lead">
+            Podporné otázky, medzery v znalostnej báze a nesprávne smerovanie.
+            Návrhy obsahu vyžadujú ľudské schválenie - odtiaľto sa nič nepublikuje.
+          </p>
+          <div id="faqBody"></div>
+        </section>
+
+        <section class="section" id="s-languages">
+          <h2>Multilingual Intelligence</h2>
+          <p class="lead">SK, CZ, DE, EN, PL, HU a VI. Pôvodné znenie zákazníckych správ sa nikdy neprepisuje.</p>
+          <div id="languagesBody"></div>
+        </section>
+
+        <section class="section" id="s-behavioral">
+          <h2>Behavioral Intelligence</h2>
+          <p class="lead">
+            Pozorovaná miera preklikov sa zobrazuje oddelene od vyhladenej pravdepodobnosti,
+            ktorú používa ranking - sú to dve rôzne čísla.
+          </p>
+          <div id="behavioralBody"></div>
+        </section>
+
+        <section class="section" id="s-releases">
+          <h2>Release Monitoring</h2>
+          <p class="lead">
+            Verzie sa porovnávajú vedľa seba. Rozdiel medzi nimi nie je dôkazom, že ho spôsobilo vydanie.
+          </p>
+          <div id="releasesBody"></div>
+        </section>
+
+        <section class="section" id="s-alerts">
+          <h2>Alerts &amp; Opportunities</h2>
+          <p class="lead">
+            Každé upozornenie uvádza svoj dôkaz, veľkosť vzorky a prekročený prah.
+            Externé notifikácie nie sú aktivované.
+          </p>
+          <div id="alertsBody"></div>
+        </section>
+
+        <section class="section" id="s-exports">
+          <h2>Reports &amp; Exports</h2>
+          <p class="lead">
+            Exporty používajú rovnaké filtre ako dashboard. CSV je chránené proti injekcii vzorcov.
+          </p>
+          <div id="exportsBody"></div>
+        </section>
+
+        <section class="section" id="s-system">
+          <h2>System Health</h2>
+          <p class="lead">Stav analytických streamov, trvalého úložiska a identity vydania.</p>
+          <div id="systemBody"></div>
+        </section>
+
+        <section class="section" id="s-tools">
+          <h2>Admin Tools</h2>
+          <p class="lead">Pôvodný admin dashboard zostáva plne funkčný - žiadny nástroj nebol odstránený.</p>
+          <div class="card">
+            <h3>Pôvodné nástroje</h3>
+            <p style="font-size:13px;">
+              Behavioral ranking, FBT páry, embeddings rebuild, learning engine a search-quality nástroje
+              nájdete v pôvodnom rozhraní:
+            </p>
+            <p><a href="/static/admin_dashboard.html">← Otvoriť Foodland Admin Dashboard</a></p>
+          </div>
+          <div class="card">
+            <h3>Embeddings</h3>
+            <p style="font-size:13px;color:var(--muted);">
+              Prebuduje embeddings pre sémantické vyhľadávanie. Volá OpenAI API pre každý produkt.
+            </p>
+            <button class="btn" id="rebuildBtn" type="button">Prebudovať embeddings</button>
+            <div id="rebuildResult" style="margin-top:10px;"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script>
+      (function () {
+        "use strict";
+        const API = window.location.origin;
+        let token = "";
+        const loaded = new Set();
+        let requestSeq = 0;
+
+        // ---------- helpers ----------
+        function esc(value) {
+          return String(value == null ? "" : value).replace(/[&<>"']/g, function (c) {
+            return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+          });
+        }
+        function num(value) {
+          return value == null ? "-" : Number(value).toLocaleString("sk-SK");
+        }
+        function pct(value) {
+          return value == null ? null : (Number(value) * 100).toFixed(1) + " %";
+        }
+        function ms(value) {
+          return value == null ? "-" : Math.round(Number(value)) + " ms";
+        }
+        function tsLocal(ts) {
+          if (!ts) return "-";
+          try { return new Date(ts * 1000).toLocaleString("sk-SK"); } catch (e) { return String(ts); }
+        }
+
+        function filterState() {
+          const period = document.getElementById("fPeriod").value;
+          const state = {
+            period: period,
+            view: document.getElementById("fView").value,
+            language: document.getElementById("fLanguage").value,
+            intent: document.getElementById("fIntent").value.trim(),
+            response_status: document.getElementById("fStatus").value,
+            q: document.getElementById("fQuery").value.trim(),
+          };
+          if (period === "custom") {
+            state.start = document.getElementById("fStart").value;
+            state.end = document.getElementById("fEnd").value;
+          }
+          return state;
+        }
+
+        function buildUrl(path, extra) {
+          const params = new URLSearchParams();
+          const state = Object.assign({}, filterState(), extra || {});
+          Object.keys(state).forEach(function (key) {
+            if (state[key] !== "" && state[key] != null) params.set(key, state[key]);
+          });
+          return API + path + "?" + params.toString();
+        }
+
+        async function apiGet(path, extra) {
+          const response = await fetch(buildUrl(path, extra), { headers: { "x-admin-token": token } });
+          if (response.status === 401) { lock("Neplatný admin token."); throw new Error("unauthorized"); }
+          if (response.status === 404) throw new Error("Admin rozhranie nie je na tomto serveri zapnuté.");
+          if (response.status === 400) {
+            const body = await response.json().catch(function () { return {}; });
+            throw new Error(body.detail || "Neplatný filter.");
+          }
+          if (!response.ok) throw new Error("Požiadavka zlyhala (" + response.status + ").");
+          return response.json();
+        }
+
+        function setError(message) {
+          document.getElementById("globalError").innerHTML = message
+            ? '<div class="notice bad">' + esc(message) + "</div>"
+            : "";
+        }
+
+        function renderWindow(payload) {
+          const w = (payload && payload.window) || null;
+          const p = (payload && payload.provenance) || null;
+          if (!w) { document.getElementById("windowBar").textContent = "-"; return; }
+          const boundary = w.boundary === "rolling"
+            ? "kĺzavé okno (nie kalendárne)"
+            : w.boundary === "unbounded" ? "bez dolnej hranice" : "kalendárne dni";
+          let text =
+            "<strong>" + esc(w.label) + "</strong> &middot; " +
+            esc(w.start_display || "od začiatku") + " → " + esc(w.end_display) +
+            " &middot; " + esc(w.timezone) + " &middot; " + boundary;
+          if (p) {
+            text += " &middot; potvrdení zákazníci: <strong>" + num(p.confirmed_customer) + "</strong>" +
+              " / neznámy pôvod: <strong>" + num(p.unknown_origin) + "</strong>";
+          }
+          document.getElementById("windowBar").innerHTML = text;
+        }
+
+        function provenanceNotice(payload) {
+          const p = payload && payload.provenance;
+          if (!p || p.total_records === 0) return "";
+          if (p.customer_only_reliable) return "";
+          const share = p.unknown_origin_share == null ? "-" : pct(p.unknown_origin_share);
+          return (
+            '<div class="notice warn">' +
+            "<strong>Pôvod prevádzky nie je úplný.</strong> " +
+            num(p.unknown_origin) + " z " + num(p.total_records) +
+            " záznamov (" + esc(share) + ") nemá zaznamenaný pôvod - ide o záznamy spred schémy V2.31a. " +
+            "Čísla „potvrdených zákazníkov“ sú preto <em>dolný odhad</em>, nie meranie. " +
+            "Neznáme záznamy sa nikdy nepočítajú ako zákazníci." +
+            "</div>"
+          );
+        }
+
+        function truncationNotice(payload) {
+          if (!payload || !payload.truncated) return "";
+          return '<div class="notice warn">Výsledok je orezaný limitom na veľkosť zostavy. Zúžte obdobie pre úplné dáta.</div>';
+        }
+
+        function kpi(label, value, options) {
+          const o = options || {};
+          if (value == null) {
+            return (
+              '<div class="kpi"><div class="value na">nedostupné</div><div class="label">' + esc(label) + "</div>" +
+              (o.reason ? '<div class="denominator">' + esc(o.reason) + "</div>" : "") +
+              "</div>"
+            );
+          }
+          let delta = "";
+          if (o.delta && typeof o.delta.delta === "number") {
+            const direction = o.delta.delta === 0 ? "" : o.delta.delta > 0 ? "up" : "down";
+            const good = o.lowerIsBetter ? o.delta.delta < 0 : o.delta.delta > 0;
+            const cls = o.delta.delta === 0 ? "" : good ? "up" : "down";
+            const sign = o.delta.delta > 0 ? "+" : "";
+            delta =
+              '<div class="delta ' + cls + '">' + sign + num(o.delta.delta) +
+              (o.delta.delta_pct == null ? "" : " (" + sign + pct(o.delta.delta_pct) + ")") +
+              " oproti predch. obdobiu</div>";
+          }
+          return (
+            '<div class="kpi"><div class="value">' + esc(value) + "</div>" +
+            '<div class="label">' + esc(label) + "</div>" +
+            (o.denominator != null ? '<div class="denominator">z ' + num(o.denominator) + "</div>" : "") +
+            delta + "</div>"
+          );
+        }
+
+        function table(columns, rows, emptyText) {
+          if (!rows || rows.length === 0) {
+            return '<div class="empty">' + esc(emptyText || "Žiadne dáta za zvolené obdobie.") + "</div>";
+          }
+          const head = columns.map(function (c) {
+            return '<th class="' + (c.num ? "num" : "") + '">' + esc(c.label) + "</th>";
+          }).join("");
+          const body = rows.map(function (row) {
+            return "<tr>" + columns.map(function (c) {
+              const value = c.render ? c.render(row) : esc(row[c.key]);
+              return '<td class="' + (c.num ? "num" : "") + '">' + value + "</td>";
+            }).join("") + "</tr>";
+          }).join("");
+          return '<div class="table-wrap"><table><thead><tr>' + head + "</tr></thead><tbody>" + body + "</tbody></table></div>";
+        }
+
+        function bars(series) {
+          if (!series || series.length === 0) return '<div class="empty">Žiadna denná aktivita.</div>';
+          const max = Math.max.apply(null, series.map(function (d) { return d.questions; })) || 1;
+          const inner = series.map(function (d) {
+            const height = Math.max(2, Math.round((d.questions / max) * 100));
+            const failHeight = d.questions ? Math.round((d.no_results / d.questions) * height) : 0;
+            return (
+              '<div class="bar" style="height:' + height + '%" title="' +
+              esc(d.date + ": " + d.questions + " otázok, " + d.no_results + " bez výsledku") + '">' +
+              (failHeight ? '<div class="seg-fail" style="height:' + failHeight + '%"></div>' : "") +
+              "</div>"
+            );
+          }).join("");
+          return (
+            '<div class="bars">' + inner + "</div>" +
+            '<div class="bars-axis"><span>' + esc(series[0].date) + "</span><span>" +
+            esc(series[series.length - 1].date) + "</span></div>" +
+            '<p style="font-size:11px;color:var(--muted);margin:6px 0 0;">Zelená = otázky, červená časť = bez výsledku.</p>'
+          );
+        }
+
+        function originBadge(origin) {
+          const map = {
+            REAL_CUSTOMER: "ok", ADMIN_TEST: "info", DEVELOPMENT_TEST: "info",
+            GOLDEN_EVALUATION: "info", PRODUCTION_SMOKE: "info",
+            AUTOMATED_TRAFFIC: "muted", UNKNOWN_ORIGIN: "warn",
+          };
+          return '<span class="badge ' + (map[origin] || "muted") + '">' + esc(origin) + "</span>";
+        }
+
+        // ---------- sections ----------
+        async function loadOverview() {
+          const data = await apiGet("/admin/intelligence/overview");
+          renderWindow(data);
+          const m = data.metrics, c = (data.comparison && data.comparison.metrics) || {};
+          const lat = data.latency || {};
+          const commerce = data.commerce || {};
+          const html =
+            provenanceNotice(data) + truncationNotice(data) +
+            '<div class="card"><h3>Zákaznícka aktivita</h3><div class="kpis">' +
+            kpi("Otázky spolu", num(m.questions_total), { delta: c.questions_total }) +
+            kpi("Potvrdení zákazníci - otázky", num(m.questions_confirmed_customer), { delta: c.questions_confirmed_customer }) +
+            kpi("Unikátni zákazníci", num(m.unique_clients_confirmed_customer), { delta: c.unique_clients_confirmed_customer }) +
+            kpi("Sessions", num(m.sessions_confirmed_customer), { delta: c.sessions_confirmed_customer }) +
+            kpi("Konverzácie", num(m.sessions_confirmed_customer), { reason: "odvodené zo session_id" }) +
+            "</div></div>" +
+            '<div class="card"><h3>Kvalita odpovedí</h3><div class="kpis">' +
+            kpi("Bez výsledku", num(m.no_result_questions_total), { delta: c.no_result_questions_total, lowerIsBetter: true }) +
+            kpi("Podiel bez výsledku", pct(m.no_result_rate_total), { denominator: m.no_result_rate_total_denominator, delta: c.no_result_rate_total, lowerIsBetter: true }) +
+            kpi("Podiel bez výsledku (zákazníci)", pct(m.no_result_rate_confirmed_customer), { denominator: m.no_result_rate_confirmed_customer_denominator }) +
+            kpi("Neznámy intent", num(m.unknown_intent_questions), {}) +
+            kpi("Backend chyby", num(m.backend_errors), { delta: c.backend_errors, lowerIsBetter: true }) +
+            "</div>" +
+            '<p style="font-size:11px;color:var(--muted);margin:10px 0 0;">' +
+            "Presnosť odpovedí a presnosť odporúčaní sú dostupné len z ľudských hodnotení - nájdete ich v AI Quality Center." +
+            "</p></div>" +
+            '<div class="card"><h3>Odozva</h3><div class="kpis">' +
+            kpi("Medián", lat.median_ms && lat.median_ms.available ? ms(lat.median_ms.value) : null, { reason: lat.median_ms && lat.median_ms.reason, denominator: lat.sample_size }) +
+            kpi("Priemer", lat.mean_ms && lat.mean_ms.available ? ms(lat.mean_ms.value) : null, { reason: lat.mean_ms && lat.mean_ms.reason }) +
+            kpi("P95", lat.p95_ms && lat.p95_ms.available ? ms(lat.p95_ms.value) : null, { reason: lat.p95_ms && lat.p95_ms.reason }) +
+            "</div></div>" +
+            '<div class="card"><h3>Obchodná aktivita</h3><div class="kpis">' +
+            kpi("Impressions", num((commerce.counts || {}).recommendation_impression), {}) +
+            kpi("Kliky na produkt", num((commerce.counts || {}).product_clicked), {}) +
+            kpi("Pokusy o košík", num((commerce.counts || {}).add_to_cart_attempt), {}) +
+            kpi("Potvrdené pridania", num((commerce.counts || {}).add_to_cart_confirmed), {}) +
+            kpi("Spätná väzba", num((commerce.counts || {}).customer_feedback), {}) +
+            kpi("Overené nákupy", null, { reason: (data.verified_purchases || {}).reason }) +
+            "</div>" +
+            (commerce.duplicates_removed
+              ? '<p style="font-size:11px;color:var(--muted);margin:10px 0 0;">Odstránených duplicitných eventov: ' + num(commerce.duplicates_removed) + "</p>"
+              : "") +
+            "</div>" +
+            '<div class="card"><h3>Denná aktivita</h3>' + bars(data.daily) + "</div>" +
+            '<div class="card"><h3>Rozdelenie intentov</h3>' +
+            table([
+              { key: "intent", label: "Intent" },
+              { key: "count", label: "Počet", num: true, render: function (r) { return num(r.count); } },
+              { key: "share", label: "Podiel", num: true, render: function (r) { return esc(pct(r.share)); } },
+            ], data.intents) + "</div>";
+          document.getElementById("overviewBody").innerHTML = html;
+        }
+
+        let conversationOffset = 0;
+        async function loadConversations() {
+          const data = await apiGet("/admin/intelligence/conversations", { offset: conversationOffset, limit: 50 });
+          renderWindow(data);
+          const page = data.page || { rows: [] };
+          const rows = page.rows.map(function (row) {
+            const products = (row.products || []).map(function (p) {
+              return (
+                "<li>" + esc(p.title || p.id) +
+                (p.id ? ' <code>' + esc(p.id) + "</code>" : "") +
+                (p.effective_price != null ? " &middot; " + esc(p.effective_price) + " " + esc(p.currency || "") : "") +
+                (p.availability ? " &middot; " + esc(p.availability) : "") +
+                (p.link ? ' &middot; <a href="' + esc(p.link) + '" target="_blank" rel="noopener">odkaz</a>' : "") +
+                "</li>"
+              );
+            }).join("");
+            const answerBlock = row.answer_availability === "recorded"
+              ? '<div class="answer-box">' + esc(row.answer) + "</div>"
+              : '<div class="notice info">Odpoveď na túto otázku nebola zaznamenaná (otázka je staršia než záznam konverzácií). ' +
+                "Historické odpovede sa nikdy nedopĺňajú spätne. Toto <strong>nie</strong> je to isté ako „bez odpovede“.</div>";
+            return {
+              _row: row,
+              detail:
+                "<details class='row-detail'><summary>Detail konverzácie</summary><div class='detail-body'>" +
+                "<strong>Otázka</strong>" +
+                '<div class="answer-box">' + esc(row.question) + "</div>" +
+                "<strong>Odpoveď pre zákazníka</strong>" + answerBlock +
+                (products ? "<strong>Odporúčané produkty</strong><ul>" + products + "</ul>" : "") +
+                "<dl class='kv'>" +
+                "<dt>interaction_id</dt><dd><code>" + esc(row.interaction_id || "-") + "</code></dd>" +
+                "<dt>Zistený / vykonaný intent</dt><dd>" + esc(row.primary_intent || "-") + " / " + esc(row.intent || "-") + "</dd>" +
+                "<dt>Workflow</dt><dd>" + esc(row.workflow_id || "-") + "</dd>" +
+                "<dt>Dôvod bez výsledku</dt><dd>" + esc(row.no_result_reason || (row.is_no_result ? "nezaznamenaný" : "-")) + "</dd>" +
+                "<dt>Latencia / status</dt><dd>" + ms(row.latency_ms) + " / " + esc(row.status_code || "-") + "</dd>" +
+                "<dt>Verzia aplikácie</dt><dd>" + esc(row.app_version || "pred V2.31") + "</dd>" +
+                "<dt>Verzia katalógu</dt><dd><code>" + esc(row.catalog_version || "-") + "</code></dd>" +
+                "<dt>Commerce eventy</dt><dd>" + esc(JSON.stringify(row.commerce_events || {})) + "</dd>" +
+                "<dt>Spätná väzba</dt><dd>" + esc(JSON.stringify(row.feedback_ratings || [])) + "</dd>" +
+                "</dl></div></details>",
+            };
+          });
+          const html =
+            provenanceNotice(data) + truncationNotice(data) +
+            '<div class="card">' +
+            table([
+              { key: "ts", label: "Čas", render: function (r) { return esc(tsLocal(r._row.ts)); } },
+              { key: "language", label: "Jazyk", render: function (r) { return esc(r._row.language || "-"); } },
+              { key: "question", label: "Otázka", render: function (r) { return esc((r._row.question || "").slice(0, 120)); } },
+              { key: "intent", label: "Intent", render: function (r) { return esc(r._row.intent || "-"); } },
+              {
+                key: "status", label: "Stav", render: function (r) {
+                  if (r._row.is_no_result) return '<span class="badge bad">bez výsledku</span>';
+                  return '<span class="badge ok">s výsledkom</span>';
+                },
+              },
+              { key: "origin", label: "Pôvod", render: function (r) { return originBadge(r._row.traffic_origin); } },
+              { key: "n", label: "Produkty", num: true, render: function (r) { return num(r._row.recommended_product_count); } },
+              {
+                key: "answer", label: "Odpoveď", render: function (r) {
+                  return r._row.answer_availability === "recorded"
+                    ? '<span class="badge ok">uložená</span>'
+                    : '<span class="badge muted">neuložená</span>';
+                },
+              },
+              {
+                key: "review", label: "Hodnotenie", render: function (r) {
+                  const review = r._row.quality_review;
+                  return review ? '<span class="badge info">' + esc(review.classification) + "</span>" : "-";
+                },
+              },
+              { key: "version", label: "Verzia", render: function (r) { return esc(r._row.app_version || "-"); } },
+              { key: "detail", label: "", render: function (r) { return r.detail; } },
+            ], rows, "Žiadne konverzácie za zvolené obdobie a filtre.") +
+            '<div class="pager">' +
+            "<span>" + num(page.offset + 1) + "-" + num(page.offset + page.returned) + " z " + num(page.total) + "</span>" +
+            '<button class="btn ghost" id="prevPage" ' + (page.offset === 0 ? "disabled" : "") + ">Predošlé</button>" +
+            '<button class="btn ghost" id="nextPage" ' + (page.has_more ? "" : "disabled") + ">Ďalšie</button>" +
+            "</div></div>";
+          document.getElementById("conversationsBody").innerHTML = html;
+          const prev = document.getElementById("prevPage");
+          const next = document.getElementById("nextPage");
+          if (prev) prev.onclick = function () { conversationOffset = Math.max(0, conversationOffset - 50); render("conversations", true); };
+          if (next) next.onclick = function () { conversationOffset += 50; render("conversations", true); };
+        }
+
+        async function loadQuality() {
+          const data = await apiGet("/admin/intelligence/quality");
+          renderWindow(data);
+          const auto = data.automatic_signals || {};
+          const human = data.human_reviews || {};
+          const signalCards = Object.keys(auto.counts || {}).map(function (name) {
+            return kpi(name.replace("SIGNAL_", ""), num(auto.counts[name]), {});
+          }).join("");
+          const classRows = Object.keys(human.by_classification || {}).map(function (name) {
+            return { classification: name, count: human.by_classification[name] };
+          }).filter(function (r) { return r.count > 0; });
+          const html =
+            provenanceNotice(data) +
+            '<div class="notice info"><strong>Automatické signály nie sú verdikt.</strong> ' +
+            esc(auto.note || "") + " Posúdené otázky: " + num(auto.questions_considered) + ".</div>" +
+            '<div class="card"><h3>Automatické signály</h3><div class="kpis">' + signalCards + "</div></div>" +
+            '<div class="card"><h3>Ľudské hodnotenia</h3><div class="kpis">' +
+            kpi("Hodnotení spolu", num(human.reviews_total), {}) +
+            kpi("Kandidáti na regresný test", num(human.regression_candidates), {}) +
+            "</div>" +
+            (classRows.length
+              ? table([
+                  { key: "classification", label: "Klasifikácia" },
+                  { key: "count", label: "Počet", num: true, render: function (r) { return num(r.count); } },
+                ], classRows)
+              : '<div class="empty">Zatiaľ žiadne zaznamenané ľudské hodnotenia.</div>') +
+            "</div>" +
+            '<div class="card"><h3>Označené konverzácie</h3>' +
+            table([
+              { key: "ts", label: "Čas", render: function (r) { return esc(tsLocal(r.ts)); } },
+              { key: "question", label: "Otázka", render: function (r) { return esc((r.question || "").slice(0, 100)); } },
+              { key: "intent", label: "Intent" },
+              {
+                key: "signals", label: "Signály", render: function (r) {
+                  return (r.automatic_signals || []).map(function (s) {
+                    return '<span class="badge warn">' + esc(s.replace("SIGNAL_", "")) + "</span>";
+                  }).join(" ");
+                },
+              },
+              {
+                key: "answer", label: "Odpoveď", render: function (r) {
+                  return r.answer_availability === "recorded"
+                    ? '<details class="row-detail"><summary>zobraziť</summary><div class="answer-box">' + esc(r.answer) + "</div></details>"
+                    : '<span class="badge muted">neuložená</span>';
+                },
+              },
+              {
+                key: "review", label: "Hodnotenie", render: function (r) {
+                  return r.human_review
+                    ? '<span class="badge info">' + esc(r.human_review.classification) + " / " + esc(r.human_review.severity) + "</span>"
+                    : "-";
+                },
+              },
+            ], data.flagged, "Žiadne otázky s automatickými signálmi.") + "</div>" +
+            '<div class="notice info">Zaznamenanie hodnotenia nikdy nemení produkčnú AI, katalóg ani znalostnú bázu.</div>';
+          document.getElementById("qualityBody").innerHTML = html;
+        }
+
+        async function loadCommerce() {
+          const data = await apiGet("/admin/intelligence/commerce");
+          renderWindow(data);
+          const f = data.funnel || {};
+          const html =
+            provenanceNotice(data) +
+            '<div class="card"><h3>Lievik</h3><div class="kpis">' +
+            kpi("Impressions", num((f.counts || {}).recommendation_impression), {}) +
+            kpi("Kliky", num((f.counts || {}).product_clicked), {}) +
+            kpi("Miera preklikov", pct(f.click_through_rate), { denominator: f.click_through_rate_denominator }) +
+            kpi("Pokusy o košík", num((f.counts || {}).add_to_cart_attempt), {}) +
+            kpi("Potvrdené pridania", num((f.counts || {}).add_to_cart_confirmed), {}) +
+            kpi("Miera potvrdenia", pct(f.cart_confirmation_rate), { denominator: f.cart_confirmation_rate_denominator }) +
+            kpi("Tržby", null, { reason: (data.revenue || {}).reason }) +
+            "</div>" +
+            '<p style="font-size:11px;color:var(--muted);margin:10px 0 0;">' +
+            "Odstránených duplicít: " + num(f.duplicates_removed) +
+            " &middot; nemeraných typov eventov: " + esc((f.uninstrumented_events || []).join(", ") || "žiadne") +
+            (f.legacy_ambiguous_attempt_events ? " &middot; starších nejednoznačných add_to_cart: " + num(f.legacy_ambiguous_attempt_events) : "") +
+            "</p></div>" +
+            '<div class="card"><h3>Produkty podľa zapojenia</h3>' +
+            table([
+              { key: "product_sku", label: "SKU", render: function (r) { return "<code>" + esc(r.product_sku) + "</code>"; } },
+              { key: "impressions", label: "Impressions", num: true, render: function (r) { return num(r.impressions); } },
+              { key: "clicks", label: "Kliky", num: true, render: function (r) { return num(r.clicks); } },
+              { key: "cart_attempts", label: "Pokusy", num: true, render: function (r) { return num(r.cart_attempts); } },
+              { key: "cart_confirmed", label: "Potvrdené", num: true, render: function (r) { return num(r.cart_confirmed); } },
+              {
+                key: "observed_click_rate", label: "Pozorovaná miera preklikov", num: true,
+                render: function (r) {
+                  return r.observed_click_rate == null
+                    ? '<span class="badge muted">bez menovateľa</span>'
+                    : esc(pct(r.observed_click_rate)) + ' <span style="color:var(--muted);font-size:11px;">z ' + num(r.observed_click_rate_denominator) + "</span>";
+                },
+              },
+            ], data.product_engagement, "Zatiaľ žiadne produktové eventy.") + "</div>" +
+            '<div class="card"><h3>Často odporúčané, bez zapojenia</h3>' +
+            table([
+              { key: "product_sku", label: "SKU", render: function (r) { return "<code>" + esc(r.product_sku) + "</code>"; } },
+              { key: "impressions", label: "Impressions", num: true, render: function (r) { return num(r.impressions); } },
+            ], data.recommended_but_unengaged, "Žiadny produkt nemá dosť impressions bez jediného kliku.") + "</div>";
+          document.getElementById("commerceBody").innerHTML = html;
+        }
+
+        async function loadDemand() {
+          const data = await apiGet("/admin/intelligence/demand");
+          renderWindow(data);
+          const byClass = Object.keys(data.by_classification || {}).map(function (name) {
+            return kpi(name, num(data.by_classification[name]), {});
+          }).join("");
+          const html =
+            provenanceNotice(data) +
+            '<div class="card"><h3>Klasifikácia neúspešných otázok</h3><div class="kpis">' +
+            kpi("Otázky bez výsledku", num(data.no_result_questions), {}) + byClass + "</div>" +
+            '<p style="font-size:11px;color:var(--muted);margin:10px 0 0;">Katalóg: ' +
+            num((data.catalog || {}).count) + " produktov &middot; verzia <code>" + esc((data.catalog || {}).version || "-") + "</code></p></div>" +
+            '<div class="card"><h3>Najžiadanejšie nenájdené</h3>' +
+            table([
+              { key: "example_question", label: "Otázka" },
+              { key: "distinct_clients", label: "Zákazníkov", num: true, render: function (r) { return num(r.distinct_clients); } },
+              { key: "question_count", label: "Otázok", num: true, render: function (r) { return num(r.question_count); } },
+              { key: "languages", label: "Jazyky", render: function (r) { return esc((r.languages || []).join(", ") || "-"); } },
+              {
+                key: "classification", label: "Klasifikácia", render: function (r) {
+                  const cls = r.classification === "EXACT_PRODUCT_NOT_FOUND" ? "bad"
+                    : r.classification === "PRODUCT_EXISTS_SEARCH_FAILED" ? "warn" : "info";
+                  return '<span class="badge ' + cls + '">' + esc(r.classification) + "</span>";
+                },
+              },
+              {
+                key: "evidence", label: "Dôkaz z katalógu", render: function (r) {
+                  const e = r.catalog_evidence || {};
+                  return '<details class="row-detail"><summary>' + num(e.matches) + " zhôd</summary><div class='detail-body'><code>" +
+                    esc(JSON.stringify(e)) + "</code></div></details>";
+                },
+              },
+              { key: "last_seen_display", label: "Naposledy" },
+            ], data.rows, "Žiadne opakované neúspešné otázky.") + "</div>" +
+            '<div class="notice info">Tento pohľad nikdy nemení živý produktový katalóg.</div>';
+          document.getElementById("demandBody").innerHTML = html;
+        }
+
+        async function loadRecipes() {
+          const data = await apiGet("/admin/intelligence/recipes");
+          renderWindow(data);
+          const html =
+            provenanceNotice(data) +
+            '<div class="notice info">' + esc(data.note || "") + "</div>" +
+            '<div class="card"><h3>Receptový dopyt</h3><div class="kpis">' +
+            kpi("Receptové otázky", num(data.recipe_questions), {}) +
+            kpi("Nákupné zoznamy", num(data.shopping_list_questions), {}) +
+            "</div></div>" +
+            '<div class="card"><h3>Podľa jedla</h3>' +
+            table([
+              { key: "dish", label: "Jedlo" },
+              { key: "questions", label: "Otázok", num: true, render: function (r) { return num(r.questions); } },
+              { key: "no_results", label: "Bez výsledku", num: true, render: function (r) { return num(r.no_results); } },
+              {
+                key: "rate", label: "Podiel", num: true, render: function (r) {
+                  return r.no_result_rate == null ? "-" : esc(pct(r.no_result_rate)) +
+                    ' <span style="color:var(--muted);font-size:11px;">z ' + num(r.no_result_rate_denominator) + "</span>";
+                },
+              },
+            ], data.by_dish, "Žiadne receptové otázky za zvolené obdobie.") + "</div>" +
+            '<div class="card"><h3>Stav riešenia receptových plánov</h3>' +
+            table([
+              { key: "state", label: "Stav" },
+              { key: "count", label: "Počet", num: true, render: function (r) { return num(r.count); } },
+            ], Object.keys(data.plan_resolution_states || {}).map(function (k) {
+              return { state: k, count: data.plan_resolution_states[k] };
+            }), "Žiadne zaznamenané receptové rozhodnutia.") + "</div>";
+          document.getElementById("recipesBody").innerHTML = html;
+        }
+
+        async function loadFaq() {
+          const data = await apiGet("/admin/intelligence/faq");
+          renderWindow(data);
+          const kb = data.knowledge_base || {};
+          const html =
+            provenanceNotice(data) +
+            '<div class="card"><h3>FAQ aktivita</h3><div class="kpis">' +
+            kpi("FAQ otázky", num(data.faq_questions), {}) +
+            kpi("FAQ záznamy v znalostnej báze", num(kb.faq_records), {}) +
+            kpi("Verzia znalostnej bázy", esc(kb.version || "-"), {}) +
+            "</div></div>" +
+            '<div class="card"><h3>Nesprávne smerovanie podpory</h3>' +
+            '<p style="font-size:12px;color:var(--muted);margin:0 0 10px;">' +
+            "Otázky, ktoré vyzerajú ako požiadavka na podporu, ale neboli smerované na FAQ workflow." +
+            "</p>" +
+            table([
+              { key: "ts", label: "Čas", render: function (r) { return esc(tsLocal(r.ts)); } },
+              { key: "question", label: "Otázka" },
+              { key: "support_topic", label: "Téma", render: function (r) { return '<span class="badge warn">' + esc(r.support_topic) + "</span>"; } },
+              { key: "routed_intent", label: "Smerované na", render: function (r) { return '<span class="badge bad">' + esc(r.routed_intent) + "</span>"; } },
+              { key: "recommended_product_count", label: "Produkty", num: true, render: function (r) { return num(r.recommended_product_count); } },
+            ], data.support_routing_misses, "Žiadne nesprávne smerované podporné otázky.") + "</div>" +
+            '<div class="card"><h3>Najčastejšie FAQ otázky</h3>' +
+            table([
+              { key: "question", label: "Otázka" },
+              { key: "count", label: "Počet", num: true, render: function (r) { return num(r.count); } },
+            ], data.top_faq_questions) + "</div>" +
+            '<div class="card"><h3>Nevyriešené podporné otázky</h3>' +
+            table([
+              { key: "question", label: "Otázka" },
+              { key: "count", label: "Počet", num: true, render: function (r) { return num(r.count); } },
+              { key: "last_seen", label: "Naposledy", render: function (r) { return esc(tsLocal(r.last_seen)); } },
+            ], data.unresolved_support_questions, "Žiadne nevyriešené podporné otázky.") + "</div>" +
+            '<div class="notice info">' + esc((data.publication || {}).note || "") + "</div>";
+          document.getElementById("faqBody").innerHTML = html;
+        }
+
+        async function loadLanguages() {
+          const data = await apiGet("/admin/intelligence/languages");
+          renderWindow(data);
+          document.getElementById("languagesBody").innerHTML =
+            provenanceNotice(data) +
+            '<div class="card"><h3>Výkon podľa jazyka</h3>' +
+            table([
+              {
+                key: "language", label: "Jazyk", render: function (r) {
+                  return esc(r.language.toUpperCase()) +
+                    (r.unsupported_language ? ' <span class="badge warn">mimo 7 jazykov</span>' : "") +
+                    (r.language === "unknown" ? ' <span class="badge muted">pred V2.31</span>' : "");
+                },
+              },
+              { key: "questions", label: "Otázok", num: true, render: function (r) { return num(r.questions); } },
+              { key: "sessions", label: "Sessions", num: true, render: function (r) { return num(r.sessions); } },
+              { key: "no_results", label: "Bez výsledku", num: true, render: function (r) { return num(r.no_results); } },
+              {
+                key: "rate", label: "Podiel", num: true, render: function (r) {
+                  return r.no_result_rate == null
+                    ? '<span class="badge muted">bez dát</span>'
+                    : esc(pct(r.no_result_rate)) + ' <span style="color:var(--muted);font-size:11px;">z ' + num(r.no_result_rate_denominator) + "</span>";
+                },
+              },
+              { key: "confirmed_customer_questions", label: "Zákaznícke", num: true, render: function (r) { return num(r.confirmed_customer_questions); } },
+              {
+                key: "top_intents", label: "Hlavné intenty", render: function (r) {
+                  return esc((r.top_intents || []).map(function (i) { return i.intent + " (" + i.count + ")"; }).join(", ") || "-");
+                },
+              },
+            ], data.rows) + "</div>" +
+            '<div class="notice info">' + esc((data.translation || {}).note || "") + "</div>";
+        }
+
+        async function loadBehavioral() {
+          // Behavioral ranking is served by the pre-existing endpoint; it is
+          // deliberately NOT reimplemented here (one ranking implementation
+          // only). The observed rates below come from the commerce stream and
+          // are labelled separately from the ranking score.
+          const [ranking, commerce] = await Promise.all([
+            apiGet("/admin/analytics/behavioral-rankings", { limit: 25 }),
+            apiGet("/admin/intelligence/commerce", { limit: 25 }),
+          ]);
+          renderWindow(commerce);
+          const active = (ranking.products_with_scores || 0) > 0;
+          document.getElementById("behavioralBody").innerHTML =
+            '<div class="notice info"><strong>Dve rôzne čísla.</strong> ' +
+            "„Ranking CTR“ je vyhladená pravdepodobnosť používaná na zoradenie; " +
+            "„pozorovaná miera preklikov“ je surový pomer klikov k impressions. Nezamieňajte ich." +
+            "</div>" +
+            '<div class="card"><h3>Stav rankingu</h3><div class="kpis">' +
+            kpi("Stav", active ? "AKTÍVNY" : "ČAKÁ NA DÁTA", {}) +
+            kpi("Produktov so skóre", num(ranking.products_with_scores), {}) +
+            kpi("Baseline CTR", ranking.baseline_ctr == null ? null : Number(ranking.baseline_ctr).toFixed(4), { reason: "cold-start baseline" }) +
+            "</div></div>" +
+            '<div class="card"><h3>Ranking (vyhladené skóre)</h3>' +
+            table([
+              { key: "product_sku", label: "SKU", render: function (r) { return "<code>" + esc(r.product_sku) + "</code>"; } },
+              { key: "impressions", label: "Impressions", num: true, render: function (r) { return num(r.impressions); } },
+              { key: "clicks", label: "Kliky", num: true, render: function (r) { return num(r.clicks); } },
+              { key: "add_to_cart", label: "Do košíka", num: true, render: function (r) { return num(r.add_to_cart); } },
+              { key: "ctr", label: "Ranking CTR (vyhladené)", num: true, render: function (r) { return esc(Number(r.ctr || 0).toFixed(4)); } },
+            ], ranking.top_products, "Zatiaľ žiadne skóre - cold-start gate ešte nie je otvorený.") + "</div>" +
+            '<div class="card"><h3>Pozorované miery (surové eventy)</h3>' +
+            table([
+              { key: "product_sku", label: "SKU", render: function (r) { return "<code>" + esc(r.product_sku) + "</code>"; } },
+              { key: "impressions", label: "Impressions", num: true, render: function (r) { return num(r.impressions); } },
+              { key: "clicks", label: "Kliky", num: true, render: function (r) { return num(r.clicks); } },
+              {
+                key: "observed", label: "Pozorovaná miera preklikov", num: true, render: function (r) {
+                  return r.observed_click_rate == null
+                    ? '<span class="badge muted">bez menovateľa</span>'
+                    : esc(pct(r.observed_click_rate)) + ' <span style="color:var(--muted);font-size:11px;">z ' + num(r.observed_click_rate_denominator) + "</span>";
+                },
+              },
+            ], commerce.product_engagement, "Zatiaľ žiadne produktové eventy.") + "</div>";
+        }
+
+        async function loadReleases() {
+          const data = await apiGet("/admin/intelligence/releases");
+          renderWindow(data);
+          const current = data.current || {};
+          document.getElementById("releasesBody").innerHTML =
+            '<div class="notice info">' + esc((data.causality || {}).note || "") + "</div>" +
+            '<div class="card"><h3>Aktuálne vydanie</h3><dl class="kv">' +
+            "<dt>Verzia aplikácie</dt><dd><strong>" + esc(current.app_version) + "</strong></dd>" +
+            "<dt>Commit</dt><dd><code>" + esc(current.git_commit_short || "nedostupné") + "</code></dd>" +
+            "<dt>Prostredie</dt><dd>" + esc(current.deployment_env) + "</dd>" +
+            "<dt>Verzia katalógu</dt><dd><code>" + esc((current.catalog || {}).version || "-") + "</code> (" + num((current.catalog || {}).count) + " produktov)</dd>" +
+            "<dt>Verzia znalostnej bázy</dt><dd>" + esc(current.knowledge_version || "-") + "</dd>" +
+            "<dt>Schéma analytiky</dt><dd>" + esc(current.analytics_schema_version) + "</dd>" +
+            "<dt>Zdroj časovej zóny</dt><dd>" + esc(current.display_timezone_source) + "</dd>" +
+            "</dl></div>" +
+            '<div class="card"><h3>Podľa verzie</h3>' +
+            table([
+              { key: "app_version", label: "Verzia", render: function (r) { return esc(r.app_version); } },
+              { key: "questions", label: "Otázok", num: true, render: function (r) { return num(r.questions); } },
+              { key: "no_results", label: "Bez výsledku", num: true, render: function (r) { return num(r.no_results); } },
+              {
+                key: "rate", label: "Podiel", num: true, render: function (r) {
+                  return r.no_result_rate == null ? "-" : esc(pct(r.no_result_rate)) +
+                    ' <span style="color:var(--muted);font-size:11px;">z ' + num(r.no_result_rate_denominator) + "</span>";
+                },
+              },
+              {
+                key: "sufficient_sample", label: "Vzorka", render: function (r) {
+                  return r.sufficient_sample
+                    ? '<span class="badge ok">dostatočná</span>'
+                    : '<span class="badge warn">nedostatočná (&lt; ' + num(data.minimum_sample_for_comparison) + ")</span>";
+                },
+              },
+            ], data.by_version, "Žiadne verziované záznamy za zvolené obdobie.") + "</div>";
+        }
+
+        async function loadAlerts() {
+          const data = await apiGet("/admin/intelligence/alerts");
+          renderWindow(data);
+          const alerts = data.alerts || [];
+          const cards = alerts.length === 0
+            ? '<div class="empty">Žiadne upozornenia nad prahom pri dostatočnej veľkosti vzorky.</div>'
+            : alerts.map(function (a) {
+                const cls = a.severity === "CRITICAL" ? "bad" : a.severity === "HIGH" ? "bad" : a.severity === "MEDIUM" ? "warn" : "info";
+                return (
+                  '<div class="card"><h3><span class="badge ' + cls + '">' + esc(a.severity) + "</span> " + esc(a.code) + "</h3>" +
+                  "<p style='margin:0 0 8px;font-weight:600;'>" + esc(a.title) + "</p>" +
+                  "<dl class='kv'>" +
+                  "<dt>Dopad na zákazníka</dt><dd>" + esc(a.customer_impact) + "</dd>" +
+                  "<dt>Odporúčané preskúmanie</dt><dd>" + esc(a.recommended_investigation) + "</dd>" +
+                  "<dt>Navrhovaná priorita</dt><dd>" + esc(a.suggested_priority) + "</dd>" +
+                  "<dt>Veľkosť vzorky</dt><dd>" + num(a.sample_size) + "</dd>" +
+                  "<dt>Frekvencia</dt><dd>" + num(a.frequency) + "</dd>" +
+                  "<dt>Dotknutá verzia</dt><dd>" + esc(a.affected_version || "-") + "</dd>" +
+                  "<dt>Dôkaz</dt><dd><code>" + esc(JSON.stringify(a.evidence)) + "</code></dd>" +
+                  "</dl></div>"
+                );
+              }).join("");
+          document.getElementById("alertsBody").innerHTML =
+            '<div class="notice info">Externé notifikácie: ' +
+            esc((data.external_notifications || {}).note || "") + "</div>" + cards +
+            '<div class="card"><h3>Prahy</h3><dl class="kv">' +
+            Object.keys(data.thresholds || {}).map(function (k) {
+              return "<dt>" + esc(k) + "</dt><dd>" + esc(data.thresholds[k]) + "</dd>";
+            }).join("") + "</dl></div>";
+        }
+
+        function loadExports() {
+          const reports = [
+            ["conversations", "Úplná zostava otázok a odpovedí"],
+            ["no_results", "Zostava otázok bez výsledku"],
+            ["product_demand", "Zostava produktového dopytu"],
+            ["product_engagement", "Zapojenie produktov"],
+            ["languages", "Výkon podľa jazyka"],
+            ["intents", "Rozdelenie intentov"],
+            ["quality_reviews", "Ľudské hodnotenia kvality"],
+            ["alerts", "Upozornenia"],
+          ];
+          const rows = reports.map(function (r) {
+            return (
+              "<tr><td>" + esc(r[1]) + "</td><td><code>" + esc(r[0]) + "</code></td>" +
+              '<td><button class="btn ghost" data-report="' + esc(r[0]) + '" data-fmt="csv">CSV</button> ' +
+              '<button class="btn ghost" data-report="' + esc(r[0]) + '" data-fmt="json">JSON</button></td></tr>'
+            );
+          }).join("");
+          document.getElementById("exportsBody").innerHTML =
+            '<div class="notice info">' +
+            "Exporty používajú <strong>rovnaké filtre</strong> ako dashboard - obdobie, pohľad na prevádzku, jazyk, intent, stav aj hľadaný text. " +
+            "Hodnoty v CSV sú chránené proti injekcii vzorcov v tabuľkovom procesore." +
+            "</div>" +
+            '<div class="card"><h3>Dostupné zostavy</h3><div class="table-wrap"><table><thead><tr>' +
+            "<th>Zostava</th><th>Kód</th><th>Formát</th></tr></thead><tbody>" + rows + "</tbody></table></div>" +
+            '<p style="font-size:11px;color:var(--muted);margin:10px 0 0;">' +
+            "XLSX nie je dostupný: vyžadoval by knižnicu tabuľkového procesora, ktorú táto služba zámerne neobsahuje. " +
+            "CSV aj JSON pokrývajú rovnaké dáta.</p></div>";
+          document.getElementById("exportsBody").querySelectorAll("button[data-report]").forEach(function (btn) {
+            btn.addEventListener("click", function () { downloadExport(btn.dataset.report, btn.dataset.fmt); });
+          });
+        }
+
+        async function downloadExport(report, fmt) {
+          setError("");
+          try {
+            const url = buildUrl("/admin/intelligence/export", { report: report, export_format: fmt });
+            const response = await fetch(url, { headers: { "x-admin-token": token } });
+            if (!response.ok) {
+              const body = await response.json().catch(function () { return {}; });
+              throw new Error(body.detail || "Export zlyhal (" + response.status + ").");
+            }
+            const blob = fmt === "json"
+              ? new Blob([JSON.stringify(await response.json(), null, 2)], { type: "application/json" })
+              : await response.blob();
+            const link = document.createElement("a");
+            link.href = URL.createObjectURL(blob);
+            link.download = "foodland-" + report + "-" + filterState().period + "." + fmt;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            URL.revokeObjectURL(link.href);
+          } catch (error) {
+            setError(error.message);
+          }
+        }
+
+        async function loadSystem() {
+          const data = await apiGet("/admin/intelligence/system");
+          const release = data.release || {};
+          const durable = data.durable_storage || {};
+          const streamRows = Object.keys(data.streams || {}).map(function (name) {
+            return { stream: name, exists: data.streams[name].exists, size: data.streams[name].size_bytes };
+          });
+          document.getElementById("systemBody").innerHTML =
+            '<div class="card"><h3>Identita vydania</h3><dl class="kv">' +
+            "<dt>Verzia</dt><dd><strong>" + esc(release.app_version) + "</strong></dd>" +
+            "<dt>Commit</dt><dd><code>" + esc(release.git_commit_short || "nedostupné") + "</code></dd>" +
+            "<dt>Prostredie</dt><dd>" + esc(release.deployment_env) + "</dd>" +
+            "<dt>Schéma analytiky</dt><dd>" + esc(data.analytics_schema_version) + " (staršie záznamy: " + esc(data.legacy_analytics_schema_version) + ")</dd>" +
+            "<dt>Časová zóna</dt><dd>" + esc(data.display_timezone) + " &middot; zdroj: <code>" + esc(data.display_timezone_source) + "</code></dd>" +
+            "</dl></div>" +
+            '<div class="card"><h3>Trvalé úložisko</h3>' +
+            (durable.foodland_data_dir_configured
+              ? '<div class="notice info">Trvalé úložisko je nakonfigurované - analytika prežije redeploy.</div>'
+              : '<div class="notice bad">FOODLAND_DATA_DIR nie je nastavené: analytické dáta sa pri reštarte stratia.</div>') +
+            "<dl class='kv'>" +
+            Object.keys(durable).map(function (k) {
+              return "<dt>" + esc(k) + "</dt><dd>" + esc(String(durable[k])) + "</dd>";
+            }).join("") + "</dl></div>" +
+            '<div class="card"><h3>Analytické streamy</h3>' +
+            table([
+              { key: "stream", label: "Stream" },
+              {
+                key: "exists", label: "Existuje", render: function (r) {
+                  return r.exists ? '<span class="badge ok">áno</span>' : '<span class="badge muted">zatiaľ nie</span>';
+                },
+              },
+              { key: "size", label: "Veľkosť (B)", num: true, render: function (r) { return num(r.size); } },
+            ], streamRows) + "</div>" +
+            '<div class="card"><h3>Limity</h3><dl class="kv">' +
+            "<dt>Max. záznamov na zostavu</dt><dd>" + num(data.max_scan_records) + "</dd>" +
+            "<dt>Max. riadkov na export</dt><dd>" + num(data.max_export_rows) + "</dd>" +
+            "<dt>XLSX</dt><dd>" + esc((data.xlsx || {}).reason || "-") + "</dd>" +
+            "</dl></div>";
+        }
+
+        const loaders = {
+          overview: loadOverview,
+          conversations: loadConversations,
+          quality: loadQuality,
+          commerce: loadCommerce,
+          demand: loadDemand,
+          recipes: loadRecipes,
+          faq: loadFaq,
+          languages: loadLanguages,
+          behavioral: loadBehavioral,
+          releases: loadReleases,
+          alerts: loadAlerts,
+          exports: function () { loadExports(); return Promise.resolve(); },
+          system: loadSystem,
+          tools: function () { return Promise.resolve(); },
+        };
+
+        const bodies = {
+          overview: "overviewBody", conversations: "conversationsBody", quality: "qualityBody",
+          commerce: "commerceBody", demand: "demandBody", recipes: "recipesBody", faq: "faqBody",
+          languages: "languagesBody", behavioral: "behavioralBody", releases: "releasesBody",
+          alerts: "alertsBody", exports: "exportsBody", system: "systemBody",
+        };
+
+        async function render(name, force) {
+          document.querySelectorAll("#nav button").forEach(function (b) {
+            b.classList.toggle("active", b.dataset.section === name);
+          });
+          document.querySelectorAll("main .section").forEach(function (s) {
+            s.classList.toggle("active", s.id === "s-" + name);
+          });
+          if (loaded.has(name) && !force) return;
+          setError("");
+          const host = bodies[name] ? document.getElementById(bodies[name]) : null;
+          if (host) host.innerHTML = '<div class="loading"><span class="spinner"></span>Načítavam…</div>';
+          // Guard against out-of-order responses: a slow earlier request must
+          // never overwrite a newer one's rendering (async request ordering was
+          // one of the ROOT-01 suspects named in the V2.31 brief).
+          const seq = ++requestSeq;
+          try {
+            await loaders[name]();
+            if (seq !== requestSeq) return;
+            loaded.add(name);
+          } catch (error) {
+            if (seq !== requestSeq) return;
+            if (error.message !== "unauthorized") {
+              setError(error.message || "Nepodarilo sa načítať dáta.");
+              if (host) host.innerHTML = '<div class="empty">Dáta sa nepodarilo načítať.</div>';
+            }
+          }
+        }
+
+        function activeSection() {
+          const button = document.querySelector("#nav button.active");
+          return button ? button.dataset.section : "overview";
+        }
+
+        // ROOT-01: changing ANY filter invalidates EVERY section, not just the
+        // visible one. The previous dashboard reloaded only the active panel,
+        // so every other panel kept serving data from the PREVIOUS period
+        // with nothing on screen saying so.
+        function applyFilters() {
+          loaded.clear();
+          conversationOffset = 0;
+          render(activeSection(), true);
+        }
+
+        function lock(message) {
+          token = "";
+          sessionStorage.removeItem("foodlandControlCenterToken");
+          loaded.clear();
+          document.body.classList.add("locked");
+          document.getElementById("gateError").textContent = message || "";
+          document.getElementById("tokenInput").value = "";
+          document.getElementById("tokenInput").focus();
+        }
+
+        async function unlock(candidate) {
+          token = candidate;
+          document.getElementById("gateError").textContent = "";
+          try {
+            const filters = await apiGet("/admin/intelligence/filters");
+            const select = document.getElementById("fLanguage");
+            select.innerHTML = '<option value="">Všetky</option>' +
+              (filters.languages || []).map(function (l) {
+                return '<option value="' + esc(l) + '">' + esc(l.toUpperCase()) + "</option>";
+              }).join("");
+            sessionStorage.setItem("foodlandControlCenterToken", candidate);
+            document.body.classList.remove("locked");
+            render("overview", true);
+          } catch (error) {
+            token = "";
+            document.getElementById("gateError").textContent =
+              error.message === "unauthorized" ? "Neplatný admin token." : (error.message || "Chyba pripojenia.");
+          }
+        }
+
+        // ---------- wiring ----------
+        document.querySelectorAll("#nav button").forEach(function (b) {
+          b.addEventListener("click", function () { render(b.dataset.section, false); });
+        });
+        document.getElementById("applyBtn").addEventListener("click", applyFilters);
+        document.getElementById("fPeriod").addEventListener("change", function () {
+          document.getElementById("customRange").hidden = this.value !== "custom";
+          if (this.value !== "custom") applyFilters();
+        });
+        ["fView", "fLanguage", "fStatus"].forEach(function (id) {
+          document.getElementById(id).addEventListener("change", applyFilters);
+        });
+        ["fIntent", "fQuery", "fStart", "fEnd"].forEach(function (id) {
+          document.getElementById(id).addEventListener("keydown", function (e) {
+            if (e.key === "Enter") applyFilters();
+          });
+        });
+        document.getElementById("lockBtn").addEventListener("click", function () { lock(""); });
+        document.getElementById("unlockBtn").addEventListener("click", function () {
+          const value = document.getElementById("tokenInput").value.trim();
+          if (value) unlock(value);
+        });
+        document.getElementById("tokenInput").addEventListener("keydown", function (e) {
+          if (e.key === "Enter") document.getElementById("unlockBtn").click();
+        });
+        document.getElementById("rebuildBtn").addEventListener("click", async function () {
+          const btn = this;
+          const host = document.getElementById("rebuildResult");
+          btn.disabled = true;
+          host.innerHTML = '<div class="loading"><span class="spinner"></span>Prebudovávam…</div>';
+          try {
+            const response = await fetch(API + "/admin/embeddings/rebuild", {
+              method: "POST", headers: { "x-admin-token": token },
+            });
+            const body = await response.json();
+            host.innerHTML = response.ok
+              ? '<div class="notice info">Prebudovaných produktov: ' + esc(body.products_embedded) + "</div>"
+              : '<div class="notice bad">' + esc(body.detail || "Prebudovanie zlyhalo.") + "</div>";
+          } catch (error) {
+            host.innerHTML = '<div class="notice bad">' + esc(error.message) + "</div>";
+          } finally {
+            btn.disabled = false;
+          }
+        });
+
+        const saved = sessionStorage.getItem("foodlandControlCenterToken");
+        if (saved) unlock(saved); else document.getElementById("tokenInput").focus();
+      })();
+    </script>
+  </body>
+</html>

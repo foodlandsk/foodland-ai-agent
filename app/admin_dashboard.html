@@ -207,6 +207,14 @@
           <option value="60">60 dní</option>
         </select>
         <button class="secondary" id="refreshBtn" type="button">Obnoviť</button>
+        <!-- V2.31b: the Control Center is the new operational/BI surface
+             (conversations with real answers, quality review, demand,
+             exports). This dashboard stays fully functional and keeps
+             every tool it had - nothing was removed. -->
+        <a class="secondary" href="/static/admin_control_center.html"
+           style="border:1px solid var(--green);background:#fff;color:var(--green);border-radius:6px;padding:7px 14px;font-size:13px;font-weight:600;text-decoration:none;">
+          AI Control Center →
+        </a>
         <button class="secondary" id="lockBtn" type="button">Zamknúť</button>
       </div>
     </header>
@@ -577,6 +585,27 @@
           activatePanel(name, true);
         }
 
+        // V2.31a (ROOT-01) - the reporting-period defect the December 2026
+        // production audit reported as "the periods appeared inconsistent
+        // when changing dashboard filters".
+        //
+        // `loadedPanels` is a load-once cache, and the period <select>
+        // previously called reloadActivePanel(), which refreshes ONLY the
+        // visible panel. Every other panel kept loadedPanels.has(name) ===
+        // true and was therefore never refetched: an operator who loaded
+        // "Prehlad" at 30 days, switched to 7 days and then clicked
+        // "Otazky" was shown 30-day data under a 7-day filter, with nothing
+        // on screen indicating the two disagreed.
+        //
+        // Changing the period invalidates EVERY panel, not just the one in
+        // front of the operator. The currently visible panel is then
+        // reloaded immediately; the others reload lazily on their next
+        // activation, exactly as they do on first open.
+        function invalidateAllPanelsAndReload() {
+          loadedPanels.clear();
+          reloadActivePanel();
+        }
+
         function lock(message) {
           adminToken = "";
           sessionStorage.removeItem("foodlandAdminToken");
@@ -610,7 +639,7 @@
         });
 
         document.getElementById("refreshBtn").addEventListener("click", reloadActivePanel);
-        document.getElementById("daysSelect").addEventListener("change", reloadActivePanel);
+        document.getElementById("daysSelect").addEventListener("change", invalidateAllPanelsAndReload);
         document.getElementById("lockBtn").addEventListener("click", () => lock(""));
 
         document.getElementById("unlockBtn").addEventListener("click", () => {

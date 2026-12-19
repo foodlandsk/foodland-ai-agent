@@ -160,6 +160,11 @@ def execute_allergen_safety(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13b's ALLERGEN_SAFETY branch, formalized as an executor
     handler (V2.13c) - unchanged logic, moved verbatim from its former
@@ -178,7 +183,7 @@ def execute_allergen_safety(
         language=query_language,
     )
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, len(allergen_matches), intent="allergen_safety", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, len(allergen_matches), intent="allergen_safety", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": m.allergen_safety_answer(allergen_term, query_language),
         "products": allergen_matches,
@@ -200,6 +205,11 @@ def execute_missing_composition(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location."""
     import app.main as m
@@ -208,7 +218,7 @@ def execute_missing_composition(
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "missing_composition", [], [])
     _ci = m.build_customer_intent(chat_request.message, "missing_composition", language=query_language)
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="missing_composition", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, 0, intent="missing_composition", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": m.missing_composition_answer(query_language),
         "products": [],
@@ -231,6 +241,11 @@ def execute_faq(
     query_language: str,
     faq_answer: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location.
     faq_answer is passed in already-resolved (best_direct_faq_answer()
@@ -244,7 +259,7 @@ def execute_faq(
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "faq", [], [])
     _ci = m.build_customer_intent(chat_request.message, "faq", language=query_language)
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="faq", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, 0, intent="faq", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": faq_answer,
         "products": [],
@@ -268,6 +283,11 @@ def execute_random_recipe(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location."""
     import app.main as m
@@ -278,7 +298,7 @@ def execute_random_recipe(
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "recipe", [], random_recipes)
     _ci = m.build_customer_intent(chat_request.message, "recipe", language=query_language)
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="recipe", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, 0, intent="recipe", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": m.random_recipes_answer(random_recipes, query_language),
         "recipes": random_recipes,
@@ -299,6 +319,11 @@ def execute_reset(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location.
     _apply_session_reset(memory) is the ENTIRE state-mutation side
@@ -309,7 +334,7 @@ def execute_reset(
     m._apply_session_reset(memory)
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "reset", [], [])
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="reset", session_id=session_id, primary_intent="reset", subject="")
+        m.log_question(chat_request.message, client_key, 0, intent="reset", session_id=session_id, primary_intent="reset", subject="", interaction_id=interaction_id)
     return {
         "answer": (
             "Starting fresh - what are you looking for?"
@@ -333,6 +358,11 @@ def execute_out_of_domain(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location."""
     import app.main as m
@@ -341,7 +371,7 @@ def execute_out_of_domain(
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "unknown", [], [])
     _ci = m.build_customer_intent(chat_request.message, "unknown", language=query_language)
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="unknown", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, 0, intent="unknown", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": (
             "I can't reliably answer that as the Foodland assistant. Try asking about products, "
@@ -367,6 +397,11 @@ def execute_category_discovery(
     session_id: str,
     query_language: str,
     emit_customer_analytics: bool,
+    # V2.31a: additive, defaulted - lets this branch's analytics
+    # record be joined to its search-quality trace and its recorded
+    # customer-visible answer (same correlation every other handler
+    # already had).
+    interaction_id: str = "",
 ) -> WorkflowResult:
     """V2.13d - moved verbatim from its former inline location."""
     import app.main as m
@@ -375,7 +410,7 @@ def execute_category_discovery(
     updated_profile = m.update_user_memory(profile_key, chat_request.message, "category_discovery", [], [])
     _ci = m.build_customer_intent(chat_request.message, "category_discovery", language=query_language)
     if emit_customer_analytics:
-        m.log_question(chat_request.message, client_key, 0, intent="category_discovery", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+        m.log_question(chat_request.message, client_key, 0, intent="category_discovery", session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "", interaction_id=interaction_id)
     return {
         "answer": m.category_discovery_answer(products, query_language),
         "products": [],
@@ -559,7 +594,26 @@ def execute_recipe(
             language=query_language,
         )
         if emit_customer_analytics:
-            m.log_question(chat_request.message, client_key, 0, intent=intent, session_id=session_id, primary_intent=_ci.primary_intent, subject=_ci.subject or "")
+            # V2.31a (ROOT-05): `matches_count` used to be a hardcoded 0
+            # here, while `intent` on this very line is "recipe_to_products"
+            # precisely when `recipe_products` is NON-empty (see the
+            # `intent = "recipe_to_products" if recipe_products else "recipe"`
+            # assignment above). app.main.is_no_result_event() counts any
+            # recipe_to_products record with matches_count == 0 as a
+            # no-result, so EVERY successful recipe shopping turn was being
+            # recorded as a customer-facing failure - the cause of the
+            # otherwise implausible "31 no-results out of 31
+            # recipe_to_products questions" in the December 2026 production
+            # audit. The count now reflects what the customer was actually
+            # shown. interaction_id was also missing, which broke
+            # correlation between this record and the search-quality
+            # trace/event stream for the one workflow with the richest
+            # per-role evidence.
+            m.log_question(
+                chat_request.message, client_key, len(recipe_products), intent=intent,
+                session_id=session_id, primary_intent=_ci.primary_intent,
+                subject=_ci.subject or "", interaction_id=interaction_id,
+            )
         if recipe_products:
             recipe_answer_text = m.recipe_products_answer(recipe_product_subject, recipes, query_language, plan=recipe_shopping_plan)
         elif recipes:
@@ -632,7 +686,18 @@ def execute_recipe(
         m.update_session_memory(memory_key, chat_request.message, "recipe_to_products", _followup_products, [], knowledge_matches)
         updated_profile = m.update_user_memory(profile_key, chat_request.message, "recipe_to_products", _followup_products, [])
         if emit_customer_analytics:
-            m.log_question(chat_request.message, client_key, 0, intent="recipe_to_products", session_id=session_id, primary_intent="recipe_to_products", subject=recipe_followup_result.dish_id)
+            # V2.31a (ROOT-05): same hardcoded-zero defect as the primary
+            # recipe branch above - `_followup_products` is what the
+            # customer was actually shown for this follow-up turn
+            # ("Co este potrebujem?", "A pre 10 ludi?"), and reporting 0
+            # made every one of them a no-result.
+            m.log_question(
+                chat_request.message, client_key, len(_followup_products),
+                intent="recipe_to_products", session_id=session_id,
+                primary_intent="recipe_to_products",
+                subject=recipe_followup_result.dish_id,
+                interaction_id=interaction_id,
+            )
         return {
             "answer": _followup_answer,
             "products": _followup_products,

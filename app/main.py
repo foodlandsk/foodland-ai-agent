@@ -209,6 +209,27 @@ from app.session_state import is_opening_hours_query as _is_opening_hours_query
 from app.session_state import looks_like_opening_hours_followup as _looks_like_opening_hours_followup
 from app.session_state import is_contact_query as _is_contact_query
 from app.session_state import looks_like_contact_followup as _looks_like_contact_followup
+# V2.31a - Customer Intelligence foundation (docs/v2_31/).
+from app import analytics_events as _analytics_events
+from app import analytics_provenance as _provenance
+from app import analytics_time as _analytics_time
+from app import analytics_window as _analytics_window
+from app import customer_intelligence as _customer_intelligence
+from app import intelligence_alerts as _intelligence_alerts
+from app import intelligence_export as _intelligence_export
+from app import quality_review as _quality_review
+from app import relevance_gate as _relevance_gate
+from app import release_identity as _release_identity
+from app import traffic_origin as _traffic_origin
+from app.analytics_window import ReportingWindowError as _ReportingWindowError
+from app.support_routing import support_topic as _support_topic
+from app.support_routing import is_support_query as _is_support_query
+from app.support_routing import escalation_answer as _escalation_answer
+from app.support_routing import TOPICS_WITHOUT_GROUNDED_ANSWER as _SUPPORT_TOPICS_UNGROUNDED
+from app.support_routing import TOPIC_ACCOUNT_ACCESS as _SUPPORT_TOPIC_ACCOUNT_ACCESS
+from app.support_routing import TOPIC_B2B_PRICING as _SUPPORT_TOPIC_B2B_PRICING
+from app.support_routing import TOPIC_DISCOUNT_CODE as _SUPPORT_TOPIC_DISCOUNT_CODE
+from app.support_routing import TOPIC_REGISTRATION as _SUPPORT_TOPIC_REGISTRATION
 
 
 logging.basicConfig(
@@ -416,6 +437,11 @@ _trending_products_cache: list[dict] = []
 _trending_products_cache_at: float = 0.0
 TRENDING_CACHE_SECONDS = int(os.getenv("TRENDING_CACHE_SECONDS", "300"))
 TRENDING_EVENT_WEIGHTS = {"conversion": 8, "add_to_cart": 5, "click": 2, "impression": 1}
+
+# V2.31a: process-local, bounded event_id suppression for log_event().
+# See the comment at its use site for why this is deliberately
+# best-effort and why no metric depends on it.
+_EVENT_WRITE_GUARD = _analytics_events.EventWriteGuard()
 _fbt_data_cache: dict | None = None
 _fbt_data_cache_at: float = 0.0
 FBT_CACHE_SECONDS = int(os.getenv("FBT_CACHE_SECONDS", "300"))
@@ -3335,6 +3361,118 @@ def _search_quality_health_summary() -> dict:
     }
 
 
+def _current_release_identity() -> dict:
+    """V2.31a/h (BASELINE-01): the identity block that makes "which code
+    answered this?" answerable. Cheap - `catalog_snapshot()` caches its
+    fingerprint and only recomputes when the feed actually changes."""
+    return _release_identity.release_identity(
+        products=products,
+        knowledge=knowledge,
+        feed_refreshed_at=last_feed_refresh_at,
+    )
+
+
+def _current_catalog_version() -> str | None:
+    return (_current_release_identity().get("catalog") or {}).get("version")
+
+
+# V2.31d. Currently REPORTING-ONLY: this value is recorded on every
+# observation so an operator can see which mode produced a given row, but
+# no code path acts on it yet - `shadow` is the only implemented
+# behaviour. "enforce" is deliberately NOT implemented rather than
+# implemented-and-off: enforcement was measured to break 13-30 existing
+# contracts and to delete correct answers for misspelled and non-Slovak
+# product names, so shipping an untested switch that claims otherwise
+# would be worse than having none. Turning it on is a follow-up that needs
+# the shadow evidence and a spelling/alias resolution step first
+# (docs/v2_31/V2_31_PRODUCT_RELEVANCE_REPORT.md section 5).
+RELEVANCE_GATE_MODE = os.getenv("RELEVANCE_GATE_MODE", "shadow").strip().lower()
+
+
+def _observe_relevance_gate(decision, message: str, client_key: str, visible_count: int) -> dict:
+    """V2.31d - record what the Ingredient Resolution Relevance Gate WOULD
+    have done, without changing a single customer-facing result.
+
+    SHADOW MODE IS THE DEFAULT, AND THAT IS A FINDING, NOT A HEDGE. The
+    gate was built, wired to enforce, and then validated against all
+    11 627 customer questions in `tests/*.jsonl`. Only 14 distinct tokens
+    could ever gate - and reviewing them showed that most are cases where
+    the product DOES exist and the customer simply spelled it differently
+    or in another language:
+
+        "mate sushy ryza?"       -> "sushy" is a misspelling of sushi
+        "Chcem tamary namiesto"  -> "tamary" is a misspelling of tamari
+        "mate fish sauce?"       -> fish sauce exists, as "rybacia omacka"
+        "mate rice paper?"       -> rice paper exists, as "ryzovy papier"
+
+    Enforcing on those would DELETE correct answers for exactly the
+    customers the typo-tolerant and multilingual search was built for -
+    the opposite of the defect being fixed. Narrowing the rule until those
+    were safe (requiring the token to be entirely absent from the catalog)
+    also removes the motivating "koji" case, because "koji" does appear in
+    3 products - just never as koji rice.
+
+    So this follows the pattern this codebase already uses for a
+    classifier whose precision is not yet proven on real traffic: V2
+    taxonomy Stage A (`log_taxonomy_shadow`) and V2.11 ranking shadow
+    (`app/ranking_shadow.py`). The decision is measured and reported; the
+    customer's results are untouched.
+
+    There is deliberately NO enforcement code path. `RELEVANCE_GATE_MODE`
+    is recorded on the observation for traceability, but setting it to
+    anything else changes nothing - see its definition above for why an
+    untested switch would be worse than none.
+
+    See docs/v2_31/V2_31_PRODUCT_RELEVANCE_REPORT.md for the full
+    evidence and the recommended path to enforcement."""
+    observation = dict(decision.as_dict(), enforced=False, mode=RELEVANCE_GATE_MODE)
+    if not decision.gated:
+        return observation
+    logger.info(
+        "relevance_gate_shadow identity=%s generic=%s visible=%d (observation only)",
+        decision.identity_tokens,
+        decision.generic_tokens,
+        visible_count,
+    )
+    try:
+        path = _resolve_storage_path("RELEVANCE_GATE_SHADOW_LOG_PATH", "relevance_gate_shadow.jsonl")
+        salt = os.getenv("ANALYTICS_SALT", "")
+        record = {
+            "ts": int(time.time()),
+            "client_hash": hashlib.sha256(f"{salt}:{client_key}".encode("utf-8")).hexdigest()[:24],
+            "message": redact_pii(message)[:300],
+            "identity_tokens": list(decision.identity_tokens),
+            "generic_tokens": list(decision.generic_tokens),
+            "visible_product_count": visible_count,
+            "app_version": _release_identity.APP_VERSION,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:
+        # A shadow observation must never affect a customer response.
+        logger.warning("Failed to record relevance gate shadow observation", exc_info=True)
+    return observation
+
+
+_catalog_df_cache: dict[str, object] = {}
+
+
+def _catalog_document_frequency() -> dict[str, int]:
+    """Token -> number of products containing it, for the V2.31d relevance
+    gate. Computed once per catalog identity and reused: the gate runs on
+    a customer-facing request path, so a per-request pass over 2000+
+    products would be a real latency cost. Keyed on `id(products)` plus
+    the product count, the same cheap catalog-identity signal
+    `_build_structured_result_set` already uses for its own
+    `catalog_version`, so a feed refresh naturally invalidates it."""
+    key = f"{id(products)}:{len(products)}"
+    if _catalog_df_cache.get("key") != key:
+        _catalog_df_cache["key"] = key
+        _catalog_df_cache["value"] = _relevance_gate.build_document_frequency(products, tokenize)
+    return _catalog_df_cache["value"]  # type: ignore[return-value]
+
+
 @app.get("/health")
 def health() -> dict:
     return {
@@ -3346,6 +3484,14 @@ def health() -> dict:
         "learning": _learning_health_summary(),
         "durable_storage": _durable_storage_health_summary(),
         "search_quality": _search_quality_health_summary(),
+        # V2.31a/h: previously /health exposed NO version, commit, catalog
+        # identity or analytics schema version at all, which made the
+        # deployed revision unverifiable by any read-only mechanism
+        # (docs/v2_31/V2_31_BASELINE_AUDIT.md, BASELINE-01). Deliberately
+        # unauthenticated, exactly like the rest of /health: it contains
+        # no secret, no customer data and no filesystem path, and an
+        # operator must be able to check it before holding an admin token.
+        "release": _current_release_identity(),
     }
 
 
@@ -4156,6 +4302,1033 @@ def admin_search_quality_run(x_admin_token: str | None = Header(default=None)) -
     }
 
 
+# ==========================================================================
+# V2.31b - Foodland AI Control Center API (docs/v2_31/)
+#
+# Every endpoint below shares ONE window resolver and ONE provenance
+# definition, which is what makes "two sections of the same dashboard can
+# disagree about the period" (ROOT-01/ROOT-02) structurally impossible
+# rather than merely fixed once. All of them are READ scope except the
+# quality-review write, which is OPERATIONS.
+# ==========================================================================
+
+_CI_STREAMS = {
+    "questions": ("ANALYTICS_LOG_PATH", "question_analytics.jsonl"),
+    "events": ("EVENTS_LOG_PATH", "events.jsonl"),
+    "errors": ("ERROR_LOG_PATH", "backend_errors.jsonl"),
+    "audit": ("CUSTOMER_AUDIT_LOG_PATH", "customer_audit.jsonl"),
+    "decisions": ("RECOMMENDATION_DECISIONS_LOG_PATH", "recommendation_decisions.jsonl"),
+}
+
+
+def _ci_stream_path(stream: str) -> Path:
+    env_var, filename = _CI_STREAMS[stream]
+    return _resolve_storage_path(env_var, filename)
+
+
+def _resolve_reporting_window(
+    period: str | None,
+    days: int | None,
+    start: str | None,
+    end: str | None,
+) -> _analytics_window.ReportingWindow:
+    """Shared by every Control Center endpoint. A bad filter is a 400,
+    never a silent fallback to a different period - that silence is
+    exactly what made the December dashboard readings unreproducible."""
+    try:
+        return _analytics_window.resolve(period, days=days, start=start, end=end)
+    except _ReportingWindowError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _resolve_origin_filter(traffic_origin: str | None, view: str) -> frozenset[str] | None:
+    """Translate the dashboard's traffic controls into an origin set.
+
+    `view=customer` is the DEFAULT for customer-intelligence sections
+    (Section 14). `view=raw` is an explicit opt-in to unfiltered traffic -
+    it is never what an unqualified request gets, because unfiltered
+    traffic presented as customer data is the original defect."""
+    if traffic_origin:
+        candidate = traffic_origin.strip().upper()
+        if candidate not in _traffic_origin.TRAFFIC_ORIGINS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"unknown traffic_origin {candidate!r}; expected one of "
+                f"{', '.join(_traffic_origin.TRAFFIC_ORIGINS)}",
+            )
+        return frozenset({candidate})
+    normalized_view = (view or "customer").strip().lower()
+    if normalized_view == "raw":
+        return None
+    if normalized_view == "tests":
+        return _traffic_origin.TEST_ORIGINS
+    if normalized_view == "unknown":
+        return _traffic_origin.UNKNOWN_ORIGINS
+    if normalized_view == "customer":
+        return _traffic_origin.CONFIRMED_CUSTOMER_ORIGINS
+    raise HTTPException(
+        status_code=400,
+        detail="unknown view; expected one of customer, raw, tests, unknown",
+    )
+
+
+def _ci_load(
+    window: _analytics_window.ReportingWindow,
+    streams: tuple[str, ...],
+) -> tuple[dict[str, list[dict]], bool]:
+    loaded: dict[str, list[dict]] = {}
+    truncated = False
+    for stream in streams:
+        records, was_truncated = _customer_intelligence.read_window(_ci_stream_path(stream), window)
+        loaded[stream] = records
+        truncated = truncated or was_truncated
+    return loaded, truncated
+
+
+def _ci_filter_questions(
+    questions: list[dict],
+    origins: frozenset[str] | None,
+    *,
+    language: str | None = None,
+    intent: str | None = None,
+    app_version: str | None = None,
+    catalog_version: str | None = None,
+    response_status: str | None = None,
+    query: str | None = None,
+) -> list[dict]:
+    """The global filters (Section 14) applied once, so every section and
+    every export derives its rows from identical semantics."""
+    rows = _traffic_origin.filter_by_origins(questions, origins)
+    if language:
+        wanted = language.strip().lower()
+        rows = [r for r in rows if str(r.get("language") or "").lower() == wanted]
+    if intent:
+        wanted = intent.strip().lower()
+        rows = [r for r in rows if str(r.get("intent") or "").lower() == wanted]
+    if app_version:
+        rows = [r for r in rows if str(r.get("app_version") or "") == app_version]
+    if catalog_version:
+        rows = [r for r in rows if str(r.get("catalog_version") or "") == catalog_version]
+    if response_status:
+        wanted = response_status.strip().lower()
+        if wanted == "no_result":
+            rows = [r for r in rows if is_no_result_event(r)]
+        elif wanted == "answered":
+            rows = [r for r in rows if not is_no_result_event(r)]
+        else:
+            raise HTTPException(
+                status_code=400, detail="unknown response_status; expected no_result or answered"
+            )
+    if query:
+        needle = query.strip().lower()
+        if needle:
+            rows = [r for r in rows if needle in str(r.get("message") or "").lower()]
+    return rows
+
+
+def _ci_catalog_lookup(text: str) -> dict:
+    """Catalog EVIDENCE for a failed question (Section 34).
+
+    Deliberately a direct catalog scan over the normalized title and
+    description, NOT a call into `search_products()`. The whole point of
+    the classification is to distinguish "the product is not in the
+    assortment" from "the product is there and retrieval missed it" - so
+    asking the retrieval layer whether the product exists would make
+    those two indistinguishable again, and would guarantee the
+    EXACT_PRODUCT_NOT_FOUND verdict Section 34 forbids deriving from a
+    failed search.
+
+    Matching is conservative: a product counts only if it contains EVERY
+    content token of the question that is at least four characters long,
+    which keeps "mate kansui" from matching any product that merely
+    happens to share a short word.
+    """
+    tokens = [t for t in re.findall(r"[a-z0-9]+", normalize(text)) if len(t) >= 4]
+    tokens = [t for t in tokens if t not in _CI_STOPWORD_TOKENS]
+    if not tokens:
+        return {"matches": 0, "in_stock": 0, "visible": 0, "tokens": [], "basis": "no_searchable_token"}
+    matches = 0
+    in_stock = 0
+    visible = 0
+    for product in products:
+        haystack = f"{normalize(product.title or '')} {normalize(getattr(product, 'description', '') or '')}"
+        if not all(token in haystack for token in tokens):
+            continue
+        matches += 1
+        availability = str(getattr(product, "availability", "") or "").lower()
+        if availability in ("in_stock", "in stock", "instock", ""):
+            in_stock += 1
+        if not getattr(product, "hidden", False):
+            visible += 1
+    return {
+        "matches": matches,
+        "in_stock": in_stock,
+        "visible": visible,
+        "tokens": tokens,
+        "basis": "catalog_title_description_scan",
+        "catalog_count": len(products),
+    }
+
+
+# Slovak/English question words that carry no product meaning. Without
+# this, "mate kansui" would require a product whose text contains "mate".
+_CI_STOPWORD_TOKENS = frozenset(
+    {
+        "mate", "mata", "mame", "chcem", "potrebujem", "kolko", "kusov", "ktore", "ktory",
+        "aka", "ake", "aky", "preco", "kedy", "kde", "ako", "pre", "este", "volaco", "nieco",
+        "predavate", "predate", "dostanem", "lepsiu", "cenu", "robit", "have", "need", "what",
+        "which", "where", "when", "want", "many", "much", "there", "your", "this", "that",
+        "does", "sell", "nemate", "najdem",
+    }
+)
+
+
+def _ci_intent_no_result_counts(questions: list[dict]) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for question in questions:
+        if is_no_result_event(question):
+            counts[str(question.get("intent") or "unknown")] += 1
+    return dict(counts)
+
+
+@app.get("/admin/intelligence/filters")
+def admin_intelligence_filters(x_admin_token: str | None = Header(default=None)) -> dict:
+    """Everything the Control Center needs to build its filter bar from
+    the server's own vocabulary, so the UI can never offer a period,
+    origin or classification the backend does not accept."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    return {
+        "periods": list(_analytics_window.PERIOD_KEYS),
+        "default_period": _analytics_window.DEFAULT_PERIOD,
+        "views": ["customer", "raw", "tests", "unknown"],
+        "traffic_origins": list(_traffic_origin.TRAFFIC_ORIGINS),
+        "languages": list(_customer_intelligence.SUPPORTED_LANGUAGES),
+        "response_statuses": ["answered", "no_result"],
+        "quality_classifications": list(_quality_review.QUALITY_CLASSIFICATIONS),
+        "quality_severities": list(_quality_review.SEVERITIES),
+        "quality_review_statuses": list(_quality_review.REVIEW_STATUSES),
+        "demand_classifications": list(_customer_intelligence.DEMAND_CLASSIFICATIONS),
+        "canonical_events": list(_analytics_events.CANONICAL_EVENTS),
+        "export_formats": list(_intelligence_export.EXPORT_FORMATS),
+        "export_reports": sorted(_intelligence_export.REPORT_COLUMNS),
+        "timezone": _analytics_window.DISPLAY_TIMEZONE,
+        "release": _current_release_identity(),
+    }
+
+
+@app.get("/admin/intelligence/overview")
+def admin_intelligence_overview(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    language: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 15 - Executive Overview. Every rate ships its denominator,
+    every unavailable metric says why, and the previous equivalent period
+    is computed from the SAME window definition."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "errors", "audit", "events"))
+
+    all_questions = loaded["questions"]
+    questions = _ci_filter_questions(all_questions, origins, language=language)
+    metrics = _customer_intelligence.question_metrics(
+        questions, loaded["errors"], is_no_result=is_no_result_event
+    )
+    latency = _customer_intelligence.latency_metrics(loaded["audit"])
+    funnel = _analytics_events.commerce_funnel(
+        _traffic_origin.filter_by_origins(loaded["events"], origins)
+    )
+
+    previous = _analytics_window.previous_window(window)
+    previous_metrics = None
+    if previous is not None:
+        previous_records, _ = _customer_intelligence.read_window(_ci_stream_path("questions"), previous)
+        previous_errors, _ = _customer_intelligence.read_window(_ci_stream_path("errors"), previous)
+        previous_metrics = _customer_intelligence.question_metrics(
+            _ci_filter_questions(previous_records, origins, language=language),
+            previous_errors,
+            is_no_result=is_no_result_event,
+        )
+
+    return _customer_intelligence.envelope(
+        window,
+        questions=all_questions,
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "metrics": metrics,
+            "latency": latency,
+            "commerce": funnel,
+            "daily": _customer_intelligence.daily_series(questions, is_no_result=is_no_result_event),
+            "intents": intent_rows(questions),
+            "comparison": _customer_intelligence.comparison(
+                metrics,
+                previous_metrics,
+                (
+                    "questions_total",
+                    "questions_confirmed_customer",
+                    "unique_clients_confirmed_customer",
+                    "sessions_confirmed_customer",
+                    "no_result_questions_total",
+                    "no_result_rate_total",
+                    "backend_errors",
+                ),
+            ),
+            # Section 15 lists verified purchases as a KPI. There is no
+            # order/payment/fulfilment integration in this service, so it
+            # is reported as unavailable rather than as zero - and
+            # `conversion` events are explicitly not purchases.
+            "verified_purchases": {
+                "available": False,
+                "value": None,
+                "reason": "no verified purchase integration exists in this service",
+            },
+            "release": _current_release_identity(),
+        },
+    )
+
+
+@app.get("/admin/intelligence/conversations")
+def admin_intelligence_conversations(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    language: str | None = None,
+    intent: str | None = None,
+    response_status: str | None = None,
+    app_version: str | None = None,
+    catalog_version: str | None = None,
+    q: str | None = None,
+    offset: int = 0,
+    limit: int = 50,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 16 - Customer Conversation Explorer.
+
+    Joins each question to the answer that question actually produced, on
+    `interaction_id`. A question with no recorded answer is marked
+    `answer_availability: "not_recorded"` - never reconstructed
+    (Section 11). Server-side pagination, newest first."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "audit", "events"))
+    questions = _ci_filter_questions(
+        loaded["questions"],
+        origins,
+        language=language,
+        intent=intent,
+        app_version=app_version,
+        catalog_version=catalog_version,
+        response_status=response_status,
+        query=q,
+    )
+    rows = _customer_intelligence.conversation_rows(
+        questions, loaded["audit"], loaded["events"], is_no_result=is_no_result_event
+    )
+    reviews = _quality_review.latest_by_interaction()
+    for row in rows:
+        review = reviews.get(str(row.get("interaction_id") or ""))
+        row["quality_review"] = (
+            {
+                "classification": review.get("classification"),
+                "severity": review.get("severity"),
+                "review_status": review.get("review_status"),
+                "reviewed_at": review.get("ts"),
+            }
+            if review
+            else None
+        )
+    page = _customer_intelligence.paginate(rows, offset=offset, limit=limit)
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={"view": (view or "customer").lower(), "page": page},
+    )
+
+
+@app.get("/admin/intelligence/quality")
+def admin_intelligence_quality(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    limit: int = 100,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 17 - AI Quality Center.
+
+    `automatic_signals` and `human_reviews` are returned as SEPARATE
+    blocks and are never summed: a machine observation ("this turn
+    returned nothing") is not a verdict ("this answer was wrong")."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "audit", "events", "errors"))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    audit_index = _customer_intelligence.index_by_interaction(loaded["audit"])
+    feedback: dict[str, list[int]] = defaultdict(list)
+    for event in loaded["events"]:
+        if _analytics_events.canonical_event_name(event.get("event_type")) == _analytics_events.CUSTOMER_FEEDBACK:
+            key = str(event.get("interaction_id") or "")
+            if key and isinstance(event.get("rating"), int):
+                feedback[key].append(int(event["rating"]))
+
+    signal_counts: Counter[str] = Counter()
+    flagged: list[dict] = []
+    reviews_by_interaction = _quality_review.latest_by_interaction()
+    for question in questions:
+        interaction_id = str(question.get("interaction_id") or "")
+        turn = audit_index.get(interaction_id) if interaction_id else None
+        signals = _quality_review.automatic_signals(
+            question=question,
+            audit_turn=turn,
+            is_no_result=is_no_result_event(question),
+            feedback_ratings=feedback.get(interaction_id, []),
+        )
+        for signal in signals:
+            signal_counts[signal] += 1
+        if signals:
+            flagged.append(
+                {
+                    "ts": question.get("ts"),
+                    "interaction_id": interaction_id or None,
+                    "question": question.get("message"),
+                    "intent": question.get("intent"),
+                    "language": question.get("language"),
+                    "traffic_origin": _traffic_origin.classify_record(question),
+                    "automatic_signals": signals,
+                    "answer_availability": "recorded" if turn else "not_recorded",
+                    "answer": (turn or {}).get("answer"),
+                    "app_version": question.get("app_version"),
+                    "human_review": reviews_by_interaction.get(interaction_id),
+                }
+            )
+    flagged.sort(key=lambda r: int(r.get("ts") or 0), reverse=True)
+
+    in_window_reviews = [
+        review for review in _quality_review.read_reviews() if window.contains(review.get("ts"))
+    ]
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "automatic_signals": {
+                "vocabulary": list(_quality_review.AUTOMATIC_SIGNALS),
+                "counts": {name: signal_counts.get(name, 0) for name in _quality_review.AUTOMATIC_SIGNALS},
+                "questions_considered": len(questions),
+                "note": "Machine-observable facts only. Never a judgement about answer correctness.",
+            },
+            "human_reviews": _quality_review.review_summary(in_window_reviews),
+            "flagged": flagged[: max(1, min(int(limit or 100), 500))],
+            "production_effect": {
+                "changes_production": False,
+                "note": "Recording a review never modifies the AI, catalog or knowledge base (Section 17/42).",
+            },
+        },
+    )
+
+
+class QualityReviewRequest(BaseModel):
+    """V2.31b Section 17 - one human review decision."""
+
+    interaction_id: str = Field(min_length=1, max_length=64)
+    classification: str = Field(min_length=1, max_length=40)
+    severity: str = Field(min_length=1, max_length=20)
+    reviewer: str = Field(min_length=1, max_length=120)
+    problem_description: str = Field(default="", max_length=2000)
+    evidence: str = Field(default="", max_length=4000)
+    recommended_correction: str = Field(default="", max_length=2000)
+    related_faq: str = Field(default="", max_length=200)
+    related_products: list[str] = Field(default_factory=list, max_length=50)
+    affected_version: str = Field(default="", max_length=64)
+    review_status: str = Field(default=_quality_review.REVIEW_CONFIRMED, max_length=20)
+    regression_candidate: bool = False
+
+
+@app.post("/admin/intelligence/quality/reviews")
+def admin_intelligence_record_quality_review(
+    review_request: QualityReviewRequest,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Append one human review. OPERATIONS scope - it writes durable
+    state - but deliberately NOT PROMOTION: a review can never change
+    what is live for customers, so it must not require the scope that
+    can."""
+    _require_admin_scope(x_admin_token, _SCOPE_OPERATIONS)
+    try:
+        record = _quality_review.record_review(
+            interaction_id=review_request.interaction_id,
+            classification=review_request.classification,
+            severity=review_request.severity,
+            reviewer=review_request.reviewer,
+            problem_description=review_request.problem_description,
+            evidence=review_request.evidence,
+            recommended_correction=review_request.recommended_correction,
+            related_faq=review_request.related_faq,
+            related_products=review_request.related_products,
+            affected_version=review_request.affected_version or _release_identity.APP_VERSION,
+            review_status=review_request.review_status,
+            regression_candidate=review_request.regression_candidate,
+        )
+    except _quality_review.QualityReviewError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"recorded": True, "review": record, "changes_production": False}
+
+
+@app.get("/admin/intelligence/commerce")
+def admin_intelligence_commerce(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    limit: int = 25,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 18 - Commerce Intelligence. Deduplicated events, explicit
+    denominators, and no revenue or completed-order figures (none can be
+    observed in this service)."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("events", "questions"))
+    scoped_events = _traffic_origin.filter_by_origins(loaded["events"], origins)
+    engagement = _customer_intelligence.product_engagement(scoped_events, limit=limit)
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "funnel": _analytics_events.commerce_funnel(scoped_events),
+            "product_engagement": engagement,
+            "recommended_but_unengaged": _customer_intelligence.recommended_but_unengaged(engagement),
+            "recipe_driven_questions": sum(
+                1 for q in loaded["questions"] if str(q.get("intent") or "") == "recipe_to_products"
+            ),
+            "revenue": {
+                "available": False,
+                "value": None,
+                "reason": "no verified purchase integration exists in this service",
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/demand")
+def admin_intelligence_demand(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    limit: int = 50,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Sections 34/35 - Product Demand. Each failed question is classified
+    against CATALOG evidence, so a retrieval defect is never reported as a
+    missing product."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions",))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    failed = [q for q in questions if is_no_result_event(q)]
+    rows = _customer_intelligence.demand_rows(
+        failed,
+        catalog_lookup=_ci_catalog_lookup,
+        normalize_key=normalized_question_key,
+        limit=limit,
+    )
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "classifications": list(_customer_intelligence.DEMAND_CLASSIFICATIONS),
+            "no_result_questions": len(failed),
+            "rows": rows,
+            "by_classification": dict(Counter(row["classification"] for row in rows)),
+            "catalog": _current_release_identity()["catalog"],
+            "catalog_mutation": {
+                "performed": False,
+                "note": "This view never changes the live product catalog (Section 35).",
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/recipes")
+def admin_intelligence_recipes(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    limit: int = 50,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 36 - Recipe Intelligence, derived from the recipe/
+    recipe_to_products question records and their recorded decisions."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "decisions"))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    recipe_questions = [
+        q for q in questions if str(q.get("intent") or "") in ("recipe", "recipe_to_products")
+    ]
+    by_dish: Counter[str] = Counter()
+    failures: Counter[str] = Counter()
+    for question in recipe_questions:
+        dish = str(question.get("subject") or "") or "unspecified"
+        by_dish[dish] += 1
+        if is_no_result_event(question):
+            failures[dish] += 1
+
+    decision_states: Counter[str] = Counter()
+    for decision in loaded["decisions"]:
+        if str(decision.get("decision_type") or "") == "recipe_shopping":
+            decision_states[str(decision.get("state") or "unknown")] += 1
+
+    safe_limit = max(1, min(int(limit or 50), 200))
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "recipe_questions": len(recipe_questions),
+            "shopping_list_questions": sum(
+                1 for q in recipe_questions if str(q.get("intent") or "") == "recipe_to_products"
+            ),
+            "by_dish": [
+                {
+                    "dish": dish,
+                    "questions": count,
+                    "no_results": failures.get(dish, 0),
+                    "no_result_rate": round(failures.get(dish, 0) / count, 4) if count else None,
+                    "no_result_rate_denominator": count,
+                }
+                for dish, count in by_dish.most_common(safe_limit)
+            ],
+            "plan_resolution_states": dict(decision_states),
+            "note": (
+                "Before V2.31a every recipe_to_products turn recorded matches_count=0 and was "
+                "therefore counted as a no-result regardless of what it recommended (ROOT-05). "
+                "Rates for windows that reach back before this release are inflated for that reason."
+            ),
+        },
+    )
+
+
+@app.get("/admin/intelligence/faq")
+def admin_intelligence_faq(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    limit: int = 50,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 37 - FAQ & Knowledge Intelligence.
+
+    `support_routing_misses` is the measurable version of ROOT-08: a
+    question that reads like a support request but was NOT routed to the
+    FAQ workflow. Reported as a candidate for investigation, never as a
+    published change."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions",))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    faq_questions = [q for q in questions if str(q.get("intent") or "") == "faq"]
+
+    misrouted: list[dict] = []
+    for question in questions:
+        if str(question.get("intent") or "") == "faq":
+            continue
+        message = str(question.get("message") or "")
+        if is_support_intent_query(message):
+            misrouted.append(
+                {
+                    "ts": question.get("ts"),
+                    "question": message,
+                    "routed_intent": question.get("intent"),
+                    "language": question.get("language"),
+                    "support_topic": support_intent_topic(message),
+                    "recommended_product_count": question.get("matches_count"),
+                    "interaction_id": question.get("interaction_id"),
+                }
+            )
+    misrouted.sort(key=lambda r: int(r.get("ts") or 0), reverse=True)
+
+    safe_limit = max(1, min(int(limit or 50), 200))
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "faq_questions": len(faq_questions),
+            "top_faq_questions": top_question_rows(faq_questions, safe_limit),
+            "unresolved_support_questions": no_result_rows(
+                [q for q in questions if is_support_intent_query(str(q.get("message") or ""))],
+                safe_limit,
+            ),
+            "support_routing_misses": misrouted[:safe_limit],
+            "knowledge_base": {
+                "version": _release_identity.knowledge_version(knowledge),
+                "faq_records": len((knowledge.get("sections") or {}).get("FAQ") or []),
+            },
+            "publication": {
+                "performed": False,
+                "note": (
+                    "Proposed FAQ additions live in docs/v2_31/V2_31_FAQ_ROUTING_REPORT.md and "
+                    "require human approval; nothing here publishes business information "
+                    "(Section 37)."
+                ),
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/languages")
+def admin_intelligence_languages(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 38 - Multilingual Intelligence across SK/CZ/DE/EN/PL/HU/VI.
+    Original customer messages are preserved verbatim; nothing here
+    translates or overwrites them."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions",))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "supported_languages": list(_customer_intelligence.SUPPORTED_LANGUAGES),
+            "rows": _customer_intelligence.language_breakdown(questions, is_no_result=is_no_result_event),
+            "translation": {
+                "performed": False,
+                "note": "Customer messages are shown in their original language, never translated in place.",
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/releases")
+def admin_intelligence_releases(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 40 - Release Monitoring.
+
+    Groups the window's questions by the application version that
+    answered them and reports each group's metrics side by side. It does
+    NOT attribute any difference to a release: nothing in this data can
+    establish causation, and Section 40 forbids asserting it."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "errors"))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for question in questions:
+        grouped[str(question.get("app_version") or "pre_v2_31_unversioned")].append(question)
+
+    rows = []
+    for version, records in sorted(grouped.items()):
+        metrics = _customer_intelligence.question_metrics(records, [], is_no_result=is_no_result_event)
+        rows.append(
+            {
+                "app_version": version,
+                "questions": metrics["questions_total"],
+                "no_results": metrics["no_result_questions_total"],
+                "no_result_rate": metrics["no_result_rate_total"],
+                "no_result_rate_denominator": metrics["no_result_rate_total_denominator"],
+                "catalog_versions": sorted({str(r.get("catalog_version") or "") for r in records if r.get("catalog_version")}),
+                "sufficient_sample": metrics["questions_total"] >= _intelligence_alerts.NO_RESULT_MIN_QUESTIONS,
+            }
+        )
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "current": _current_release_identity(),
+            "by_version": rows,
+            "minimum_sample_for_comparison": _intelligence_alerts.NO_RESULT_MIN_QUESTIONS,
+            "causality": {
+                "asserted": False,
+                "note": (
+                    "Version groups are reported side by side. A difference between them is not "
+                    "evidence that a release caused it (Section 40)."
+                ),
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/alerts")
+def admin_intelligence_alerts(
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    x_admin_token: str | None = Header(default=None),
+) -> dict:
+    """Section 41 - Alerts & Opportunities. Every alert carries its
+    evidence, its sample size and the threshold it crossed."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    loaded, truncated = _ci_load(window, ("questions", "errors", "audit"))
+    questions = _ci_filter_questions(loaded["questions"], origins)
+    metrics = _customer_intelligence.question_metrics(
+        questions, loaded["errors"], is_no_result=is_no_result_event
+    )
+    failed = [q for q in questions if is_no_result_event(q)]
+    demand = _customer_intelligence.demand_rows(
+        failed, catalog_lookup=_ci_catalog_lookup, normalize_key=normalized_question_key, limit=50
+    )
+    alerts = _intelligence_alerts.evaluate(
+        metrics=metrics,
+        latency=_customer_intelligence.latency_metrics(loaded["audit"]),
+        intent_rows=intent_rows(questions),
+        intent_no_results=_ci_intent_no_result_counts(questions),
+        demand_rows=demand,
+        language_rows=_customer_intelligence.language_breakdown(questions, is_no_result=is_no_result_event),
+        provenance=_traffic_origin.provenance_summary(loaded["questions"]),
+        app_version=_release_identity.APP_VERSION,
+        window_days=window.days,
+    )
+    return _customer_intelligence.envelope(
+        window,
+        questions=loaded["questions"],
+        truncated=truncated,
+        extra={
+            "view": (view or "customer").lower(),
+            "alerts": alerts,
+            "thresholds": {
+                "no_result_rate": _intelligence_alerts.NO_RESULT_RATE_THRESHOLD,
+                "no_result_min_questions": _intelligence_alerts.NO_RESULT_MIN_QUESTIONS,
+                "error_rate": _intelligence_alerts.ERROR_RATE_THRESHOLD,
+                "latency_p95_ms": _intelligence_alerts.LATENCY_P95_THRESHOLD_MS,
+                "missing_product_min_clients": _intelligence_alerts.MISSING_PRODUCT_MIN_CLIENTS,
+                "intent_failure_rate": _intelligence_alerts.INTENT_FAILURE_RATE_THRESHOLD,
+            },
+            "external_notifications": {
+                "enabled": False,
+                "note": "Alerts are returned over this authenticated API only - no email, webhook or scheduler.",
+            },
+        },
+    )
+
+
+@app.get("/admin/intelligence/system")
+def admin_intelligence_system(x_admin_token: str | None = Header(default=None)) -> dict:
+    """Section 13 - System Health for the analytics subsystem itself:
+    which streams exist, whether storage is durable, and which timezone
+    source is in use. No filesystem paths, no salts, no tokens."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    streams = {}
+    for stream in _CI_STREAMS:
+        path = _ci_stream_path(stream)
+        streams[stream] = {
+            "exists": path.exists(),
+            "size_bytes": path.stat().st_size if path.exists() else 0,
+        }
+    # V2.31b/i: the Control Center reports durability as BOOLEANS only.
+    # `_durable_storage_health_summary()` includes absolute mount paths
+    # (`/data/foodland-ai-agent`, `config/ranking_profiles`, ...), and
+    # this project's own stated standard for an admin status surface -
+    # app/customer_audit.py::audit_status - is "no filesystem paths
+    # beyond a boolean existence check". An operator needs to know
+    # WHETHER storage is durable, not where it is mounted. /health keeps
+    # its existing shape unchanged: operators already rely on it and the
+    # fields there predate this release (recorded as an accepted
+    # low-severity observation in V2_31_SECURITY_PRIVACY_REPORT.md).
+    _durable = _durable_storage_health_summary()
+    durable_flags = {
+        key: value for key, value in _durable.items() if isinstance(value, bool)
+    }
+    return {
+        "release": _current_release_identity(),
+        "durable_storage": durable_flags,
+        "streams": streams,
+        "display_timezone": _analytics_window.DISPLAY_TIMEZONE,
+        "display_timezone_source": _analytics_time.timezone_source(),
+        "analytics_schema_version": _release_identity.ANALYTICS_SCHEMA_VERSION,
+        "legacy_analytics_schema_version": _release_identity.LEGACY_ANALYTICS_SCHEMA_VERSION,
+        "max_scan_records": _customer_intelligence.MAX_SCAN_RECORDS,
+        "max_export_rows": _intelligence_export.MAX_EXPORT_ROWS,
+        "xlsx": _intelligence_export.xlsx_availability(),
+    }
+
+
+@app.get("/admin/intelligence/export")
+def admin_intelligence_export(
+    report: str,
+    export_format: str = "csv",
+    period: str | None = None,
+    days: int | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    view: str = "customer",
+    traffic_origin: str | None = None,
+    language: str | None = None,
+    intent: str | None = None,
+    response_status: str | None = None,
+    q: str | None = None,
+    limit: int = _intelligence_export.MAX_EXPORT_ROWS,
+    x_admin_token: str | None = Header(default=None),
+) -> Any:
+    """Section 20 - secure filtered exports.
+
+    Exports reconcile with the dashboard by construction: they are built
+    from the SAME window resolver, the SAME origin filter and the SAME
+    row builders the corresponding section uses. CSV values are
+    neutralised against spreadsheet formula injection."""
+    _require_admin_scope(x_admin_token, _SCOPE_READ)
+    window = _resolve_reporting_window(period, days, start, end)
+    origins = _resolve_origin_filter(traffic_origin, view)
+    fmt = (export_format or "csv").strip().lower()
+    if fmt == _intelligence_export.FORMAT_XLSX:
+        raise HTTPException(status_code=400, detail=_intelligence_export.xlsx_availability()["reason"])
+    if fmt not in (_intelligence_export.FORMAT_CSV, _intelligence_export.FORMAT_JSON):
+        raise HTTPException(
+            status_code=400,
+            detail=f"unknown export_format {fmt!r}; expected csv or json",
+        )
+    try:
+        columns = _intelligence_export.resolve_columns(report)
+    except _intelligence_export.ExportError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    loaded, truncated_scan = _ci_load(window, ("questions", "audit", "events"))
+    questions = _ci_filter_questions(
+        loaded["questions"],
+        origins,
+        language=language,
+        intent=intent,
+        response_status=response_status,
+        query=q,
+    )
+
+    if report == "conversations":
+        rows = _customer_intelligence.conversation_rows(
+            questions, loaded["audit"], loaded["events"], is_no_result=is_no_result_event
+        )
+    elif report == "no_results":
+        rows = _customer_intelligence.demand_rows(
+            [x for x in questions if is_no_result_event(x)],
+            catalog_lookup=_ci_catalog_lookup,
+            normalize_key=normalized_question_key,
+            limit=200,
+        )
+    elif report == "product_demand":
+        rows = _customer_intelligence.demand_rows(
+            [x for x in questions if is_no_result_event(x)],
+            catalog_lookup=_ci_catalog_lookup,
+            normalize_key=normalized_question_key,
+            limit=200,
+        )
+    elif report == "product_engagement":
+        rows = _customer_intelligence.product_engagement(
+            _traffic_origin.filter_by_origins(loaded["events"], origins), limit=200
+        )
+    elif report == "languages":
+        rows = _customer_intelligence.language_breakdown(questions, is_no_result=is_no_result_event)
+    elif report == "intents":
+        rows = intent_rows(questions)
+    elif report == "quality_reviews":
+        rows = [r for r in _quality_review.read_reviews() if window.contains(r.get("ts"))]
+    elif report == "alerts":
+        rows = _intelligence_alerts.evaluate(
+            metrics=_customer_intelligence.question_metrics(
+                questions, loaded.get("errors", []), is_no_result=is_no_result_event
+            ),
+            latency=_customer_intelligence.latency_metrics(loaded["audit"]),
+            intent_rows=intent_rows(questions),
+            intent_no_results=_ci_intent_no_result_counts(questions),
+            demand_rows=[],
+            language_rows=_customer_intelligence.language_breakdown(questions, is_no_result=is_no_result_event),
+            provenance=_traffic_origin.provenance_summary(loaded["questions"]),
+            app_version=_release_identity.APP_VERSION,
+            window_days=window.days,
+        )
+    else:  # pragma: no cover - resolve_columns already rejects anything else
+        raise HTTPException(status_code=400, detail=f"unknown report {report!r}")
+
+    safe_limit = max(1, min(int(limit or _intelligence_export.MAX_EXPORT_ROWS), _intelligence_export.MAX_EXPORT_ROWS))
+    if fmt == _intelligence_export.FORMAT_JSON:
+        projected, truncated = _intelligence_export.to_json(rows, columns, limit=safe_limit)
+        return {
+            "report": report,
+            "format": fmt,
+            "window": window.as_dict(),
+            "view": (view or "customer").lower(),
+            "columns": list(columns),
+            "row_count": len(projected),
+            "truncated": truncated or truncated_scan,
+            "rows": projected,
+        }
+
+    text, truncated = _intelligence_export.to_csv(rows, columns, limit=safe_limit)
+    from fastapi.responses import Response
+
+    return Response(
+        content=text,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="foodland-{report}-{window.period}.csv"',
+            "X-Foodland-Export-Truncated": "true" if (truncated or truncated_scan) else "false",
+            "X-Foodland-Export-Window": f"{window.start_ts or 0}-{window.end_ts}",
+        },
+    )
+
+
 def session_memory_key(session_id: str, client_key: str) -> str:
     raw_session = re.sub(r"[^a-zA-Z0-9_-]", "", str(session_id or ""))[:64]
     if raw_session:
@@ -4828,6 +6001,12 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
     needs_article_context = is_article_info_intent(chat_request.message) or is_product_decision_help_request(chat_request.message)
     explicit_article_request = is_explicit_article_request(chat_request.message)
     query_language = detect_query_language(chat_request.message)
+    # V2.31a: refine the bound provenance with the language this request
+    # ACTUALLY detected, reusing the value the pipeline already computed
+    # rather than running the detector a second time (two calls could
+    # disagree, and the analytics record must report what the answer was
+    # actually composed in). No-op when nothing is bound.
+    _provenance.set_language(query_language)
     knowledge_sections = knowledge_sections_for_intent(
         is_faq_query=is_faq_query,
         is_random_recipe_query=is_random_recipe_query,
@@ -4855,6 +6034,7 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     if is_nutrition_data_query(chat_request.message):
@@ -4936,11 +6116,26 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     faq_answer = None
     if is_faq_query:
         faq_answer = best_direct_faq_answer(chat_request.message, knowledge) or best_faq_answer(knowledge_matches)
+        # V2.31c (ROOT-08) - for the topics MEASURED as having zero
+        # records in data/knowledge.json (order cancellation, blocked
+        # account - V2_31_BASELINE_AUDIT.md section 5.2), any answer the
+        # retrieval above produced is wrong BY CONSTRUCTION: there is no
+        # correct record for it to have found. Observed directly while
+        # building this fix - "preco moj ucet blokovany" matched "Ake
+        # vyhody ma registrovany ucet?" on the shared token "ucet" and
+        # confidently answered a blocked-account question with
+        # "registration is not mandatory". Suppressing it here hands the
+        # turn to the honest escalation branch below instead of
+        # substituting a plausible-sounding unrelated answer, which is
+        # worse for the customer than saying we cannot see their account.
+        if faq_answer and _support_topic(chat_request.message) in _SUPPORT_TOPICS_UNGROUNDED:
+            faq_answer = None
     if faq_answer and is_faq_query:
         # V2.15c (rt0014): remember the raw question text so a later,
         # genuinely referential follow-up ("Prilož mi Google link na
@@ -4971,7 +6166,50 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             query_language=query_language,
             faq_answer=faq_answer,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
+
+    # V2.31c (ROOT-08) - the FALL-THROUGH half of the support-routing
+    # defect. "Potrebujem stornovat objednavku" already satisfied
+    # is_faq_intent() before this release (the existing `objednav` marker
+    # matches "objednavku"), so FAQ retrieval ran - and found nothing,
+    # because data/knowledge.json has zero records about cancelling an
+    # order. The cascade then fell all the way through to product search
+    # and answered a support request with "I did not find an exact
+    # product". Verified by direct probe against this exact code before
+    # the fix (V2_31_BASELINE_AUDIT.md section 5, Q1/Q2/Q4).
+    #
+    # This branch fires ONLY when all three hold:
+    #   - the message is a recognised support topic,
+    #   - that topic is about a specific customer's own order/account,
+    #     which this service has no integration to read, and
+    #   - FAQ retrieval above produced nothing.
+    # So it can never pre-empt a grounded FAQ answer (that branch returned
+    # already), and it never fires for a product question. It is the same
+    # tier and shape as the existing missing_composition / nutrition_data
+    # / product_dating / invoice_support honesty branches, and it points
+    # at the same business-owner-confirmed support channel they do -
+    # never at an invented contact, deadline, fee or account status.
+    _support_intent_topic = _support_topic(chat_request.message)
+    if _support_intent_topic is not None:
+        _support_escalation = _escalation_answer(_support_intent_topic, query_language)
+        if _support_escalation:
+            updated_profile = update_user_memory(profile_key, chat_request.message, "faq", [], [])
+            log_question(
+                chat_request.message, client_key, 0, intent="faq", session_id=session_id,
+                primary_intent="faq", subject=f"support:{_support_intent_topic}",
+                interaction_id=interaction_id,
+            )
+            return {
+                "answer": _support_escalation,
+                "products": [],
+                "articles": [],
+                "knowledge": knowledge_summary({}),
+                "memory": public_user_memory_summary(updated_profile),
+                "intent": "faq",
+                "support_topic": _support_intent_topic,
+                "support_escalation": True,
+            }
 
     if is_random_recipe_query:
         # V2.13d: verbatim code motion into app.workflow_executor.
@@ -4987,6 +6225,7 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     # V2.9 (Section 30) - explicit reset clears shopping/task state and
@@ -5002,6 +6241,7 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     # V2.14b (docs/recommendation-comparison-v2.14b.md) - activates the
@@ -5368,6 +6608,7 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     if is_category_discovery_query(chat_request.message):
@@ -5382,6 +6623,7 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             session_id=session_id,
             query_language=query_language,
             emit_customer_analytics=execution_context.emit_customer_analytics,
+            interaction_id=interaction_id,
         )
 
     already_have_subject = detect_already_have_subject(routing_message)
@@ -5679,6 +6921,25 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
         # and pagination - every OTHER special_subject entry (mild/hot/
         # kids_snack/rice_cooker/sushi_rice/...) is untouched.
         matches = _format_result_set_products(products, structured_presentation.initial_page_ids())
+        # V2.31d - Ingredient Resolution Relevance Gate. THIS is the arm
+        # the measured case actually lands on: "Mate koji ryzu?" matches
+        # the bare-"ryz" plain_rice detector, so structured retrieval
+        # returns the rice family (78 products, GROUPED_DISCOVERY) and the
+        # answer never mentions koji at all. "koji" appears in 3 of 2140
+        # products, "ryza" in 299 - the category noun was answered, the
+        # request was not. See app/relevance_gate.py for why the gate
+        # cannot fire on a purpose phrase ("na tom kha gai") or a pack
+        # size ("368 g").
+        _rice_relevance_decision = _relevance_gate.evaluate(
+            contextual_message,
+            matches,
+            tokenize=tokenize,
+            normalize=normalize,
+            document_frequency=_catalog_document_frequency(),
+        )
+        _observe_relevance_gate(
+            _rice_relevance_decision, chat_request.message, client_key, len(matches)
+        )
     elif special_subject:
         matches = special_products_for_subject(products, special_subject, chat_request.limit)
         # V2.16c (Section 19/65) - detect_special_product_subject() is
@@ -5785,6 +7046,32 @@ def _chat_impl(chat_request: ChatRequest, request: Request, execution_context: _
             matches = _format_result_set_products(products, structured_presentation.initial_page_ids())
         else:
             matches = hybrid_cached_search_products(contextual_message, chat_request.limit)
+        # V2.31d - Ingredient Resolution Relevance Gate (V2.30m, which
+        # docs/v2_31/V2_31_BASELINE_AUDIT.md ROOT-09 measured as never
+        # having been implemented: zero matches for it anywhere in the
+        # repository).
+        #
+        # Scoped to THIS arm only - the plain product-search / category
+        # path. The related/replacement/article/cross-sell/recipe branches
+        # above each resolve their subject by their own means and have
+        # their own frozen regression suites; widening the gate across all
+        # of them would be a large behavioural change this evidence does
+        # not support.
+        #
+        # Measured symptom: "Mate koji ryzu?" answered with five basmati
+        # products, because "koji" appears in 3 of 2140 products and
+        # "ryza" in 299 - retrieval matched the category noun and dropped
+        # the token carrying the request.
+        _relevance_decision = _relevance_gate.evaluate(
+            contextual_message,
+            matches,
+            tokenize=tokenize,
+            normalize=normalize,
+            document_frequency=_catalog_document_frequency(),
+        )
+        _observe_relevance_gate(
+            _relevance_decision, chat_request.message, client_key, len(matches)
+        )
     is_shopping_list_request = wants_shopping_list(contextual_message)
     if price_constraint is not None:
         # V2.27e (FUTURE_PRICE_FILTERING_DEBT, V2.27a-d read-only
@@ -6212,7 +7499,20 @@ def _chat_internal(chat_request: ChatRequest, request: Request, execution_contex
     # to ALL of them without touching every individual return site.
     _interaction_id = secrets.token_hex(8)
     _quality_start = time.perf_counter()
-    response = _chat_impl(chat_request, request, execution_context=execution_context, interaction_id=_interaction_id)
+    # V2.31a (ROOT-04): bind this request's provenance for the duration of
+    # the pipeline, so every log_question() call below - one per terminal
+    # branch of the routing cascade - records WHERE the record came from
+    # without threading five more arguments through thirteen call sites.
+    # The scope() context manager always unbinds in a finally: these run
+    # on pooled worker threads and a leaked value would carry one
+    # customer's language and origin into the next request on that thread.
+    _request_provenance = _provenance.for_request(
+        _resolved_context,
+        catalog_version=_current_catalog_version(),
+        knowledge_version=_release_identity.knowledge_version(knowledge),
+    )
+    with _provenance.scope(_request_provenance):
+        response = _chat_impl(chat_request, request, execution_context=execution_context, interaction_id=_interaction_id)
     response["answered"] = _compute_answered(response)
     response["interaction_id"] = _interaction_id
     # V2.17.1: read-only customer conversation audit capture (Section 11 -
@@ -7563,6 +8863,7 @@ def log_question(
     primary_intent: str = "",
     subject: str = "",
     interaction_id: str = "",
+    no_result_reason: str | None = None,
 ) -> None:
     path = Path(os.getenv("ANALYTICS_LOG_PATH", str(DEFAULT_RUNTIME_LOG_DIR / "question_analytics.jsonl")))
     salt = os.getenv("ANALYTICS_SALT", "")
@@ -7582,6 +8883,17 @@ def log_question(
         # compatibility reason as primary_intent/subject above.
         "interaction_id": interaction_id,
     }
+    # V2.31a (ROOT-04): provenance + release identity. Until this release
+    # the question stream - the stream EVERY headline metric in the
+    # December 2026 production audit was computed from - carried no
+    # provenance field whatsoever, so real customers could not be
+    # separated from admin/evaluation/smoke traffic in any question-level
+    # metric. These keys are strictly ADDITIVE: every pre-V2.31 record
+    # stays readable, and readers normalise a missing block to
+    # UNKNOWN_ORIGIN rather than assuming CUSTOMER (app/traffic_origin.py).
+    record.update(_provenance.current().as_record_fields())
+    if no_result_reason:
+        record["no_result_reason"] = str(no_result_reason)[:64]
     if os.getenv("ANALYTICS_INCLUDE_IP", "false").lower() == "true":
         record["ip"] = client_key
     try:
@@ -7675,7 +8987,26 @@ def log_event(event_request: EventRequest, client_key: str, execution_context: _
         # /events had no non-customer path at all before this sprint.
         "execution_context": execution_context.mode.value if execution_context is not None else None,
         "learning_eligible": execution_context.is_customer_traffic if execution_context is not None else True,
+        # V2.31a Section 8: the canonical reporting origin for this event,
+        # derived server-side from the SAME resolved execution context
+        # above plus the deployment environment - never from a client
+        # claim. Additive: pre-V2.31 records have no `traffic_origin` and
+        # app.traffic_origin.classify_record() falls back to the
+        # `execution_context` field for them.
+        "traffic_origin": _traffic_origin.classify(execution_context),
+        "analytics_schema_version": _release_identity.ANALYTICS_SCHEMA_VERSION,
+        "app_version": _release_identity.APP_VERSION,
     }
+    # V2.31a (ROOT-06): best-effort write-time idempotency. An event_id
+    # has been accepted and stored since V2.15d but was never used for
+    # anything, so a retried or double-fired widget event appended a
+    # second physical row. This guard is explicitly best-effort - it lives
+    # in process memory, so it is empty after a redeploy and not shared
+    # between workers. Every METRIC relies on read-time deduplication
+    # (app.analytics_events.deduplicate) instead, which holds across
+    # restarts and retroactively over rows already on disk.
+    if _EVENT_WRITE_GUARD.seen_before(event_request.event_id):
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as file:
@@ -8122,9 +9453,36 @@ def is_no_result_event(event: dict) -> bool:
     return intent in product_intents and int(event.get("matches_count", 0) or 0) == 0
 
 
+def is_support_intent_query(message: str) -> bool:
+    """V2.31c (ROOT-08) - whether this message is a customer-support
+    request (order cancellation, blocked account, discount code, B2B
+    pricing, ...). Thin wrapper over app.support_routing so the Control
+    Center and the routing cascade ask the same question the same way."""
+    return _is_support_query(message)
+
+
+def support_intent_topic(message: str) -> str | None:
+    return _support_topic(message)
+
+
 def is_faq_intent(message: str) -> bool:
     normalized_message = normalize(message)
     if any(marker in normalized_message for marker in FAQ_INTENT_MARKERS):
+        return True
+    # V2.31c (ROOT-08): widen the EXISTING FAQ gate with the support-topic
+    # vocabulary rather than opening a second routing path (Section 21:
+    # "Do not introduce competing intent systems unnecessarily").
+    #
+    # The December 2026 audit showed "Zlavovy kod" returning iced teas and
+    # "dostanem lepsiu cenu na ico?" returning plastic menu boxes, even
+    # though data/knowledge.json genuinely contains "Kde zadám zľavový
+    # kupón?" and "Môžem nakupovať na firmu?" - FAQ_INTENT_MARKERS simply
+    # had no zlav/kupon/ico/firm entry, so those questions never reached
+    # FAQ retrieval at all. Every marker behind this call was verified to
+    # have 0 blast-radius hits against data/products.json (see
+    # app/support_routing.py), which is what makes widening the gate safe
+    # for genuine product searches.
+    if _is_support_query(message):
         return True
     # V2.20n fix: bare "pochadz" has 12 blast-radius hits in
     # data/products.json (product-origin descriptions), so it is not a
@@ -8569,13 +9927,68 @@ def best_direct_faq_answer(message: str, loaded_knowledge: dict) -> str | None:
     best_score = 0
     best_answer = ""
 
+    # V2.31c (ROOT-08) - support-topic shortcuts, in the same narrow-
+    # conjunction style as the shipping/tracking/COD shortcuts below, and
+    # placed FIRST because each of these topics was measured answering
+    # with something unrelated at baseline. Each extracts the one
+    # authoritative record from data/knowledge.json by its own question
+    # markers - no FAQ text is duplicated into this file.
+    #
+    # Checked before everything else specifically because the generic
+    # token-overlap scoring at the bottom of this function was what
+    # produced the wrong answers: "preco moj ucet blokovany" scored
+    # against "Ake vyhody ma registrovany ucet?" purely on the shared
+    # token "ucet" and confidently returned a registration answer to a
+    # blocked-account question.
+    _support_faq_topic = _support_topic(message)
+    if _support_faq_topic == _SUPPORT_TOPIC_DISCOUNT_CODE:
+        # "Zlavovy kod" returned five iced teas at baseline, even though
+        # "Kde zadam zlavovy kupon?" exists in the knowledge base.
+        coupon_answer = direct_faq_answer_by_question_markers(
+            loaded_knowledge, required_markers=("zlavovy", "kupon")
+        )
+        if coupon_answer:
+            return coupon_answer
+    if _support_faq_topic == _SUPPORT_TOPIC_B2B_PRICING:
+        # "dostanem lepsiu cenu na ico?" returned plastic menu boxes at
+        # baseline. Foodland has two authoritative records here: whether a
+        # company can buy at all, and how a company registration differs
+        # from a private one. Prefer the former; fall back to the latter.
+        # Neither states a B2B price or discount - and this must not
+        # invent one (Section 22).
+        company_answer = direct_faq_answer_by_question_markers(
+            loaded_knowledge, required_markers=("nakupovat", "firmu")
+        ) or direct_faq_answer_by_question_markers(
+            loaded_knowledge, required_markers=("registraciou", "firma")
+        )
+        if company_answer:
+            return company_answer
+    if _support_faq_topic in (
+        _SUPPORT_TOPIC_ACCOUNT_ACCESS,
+        _SUPPORT_TOPIC_REGISTRATION,
+    ):
+        account_answer = direct_faq_answer_by_question_markers(
+            loaded_knowledge, required_markers=("zaregistrovat", "foodlande")
+        )
+        if account_answer:
+            return account_answer
+
     # "Kolko treba zaplatit za dopravu?" (how much do I need to pay for
     # delivery) has neither "stoji" nor the exact phrase "cena dopravy" -
     # it fell through to the generic delivery-methods shortcut below
     # instead. Broadened to a flexible "kolko"+"doprav" combination,
     # matching how "zadarmo"+"doprav" already works just below.
     if any(marker in normalized_message for marker in ("postovn", "cena dopravy", "stoji doprava")) or (
-        "zadarmo" in normalized_message and "doprav" in normalized_message
+        # V2.31c: "zdarma" was missing here. "doprava zadarmo" (25
+        # occurrences in the December 2026 audit) correctly quoted the
+        # 49 EUR threshold, while the near-identical "Kedy je doprava
+        # zdarma" (5 occurrences) fell through to the generic
+        # delivery-METHODS shortcut below and answered a cost question
+        # with a list of couriers. Same record, same intent, one word of
+        # Slovak/Czech variation. "free" covers the English storefront's
+        # phrasing of the same question.
+        any(marker in normalized_message for marker in ("zadarmo", "zdarma", "free"))
+        and any(marker in normalized_message for marker in ("doprav", "shipping", "delivery"))
     ) or (
         # "kolko" alone is ambiguous between cost ("kolko stoji dorucenie")
         # and duration ("kolko trva dorucenie", handled separately below by
