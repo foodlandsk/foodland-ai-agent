@@ -68,6 +68,9 @@ App version: `2.31.0`
 ## E. Quality gates
 
 - [x] Baseline established *before* any change: 3267 passed / 2 skipped / 0 failed, golden 58/58, conversation 7/7
+- [x] Final suite on the release code: **3635 passed / 2 skipped / 0 failed** — totals reconcile exactly (3267 + 368 new)
+- [x] Final golden/conversation on the release code: **58/58 and 7/7**, `recall@5` bit-identical to baseline
+- [x] Frontend gate: **58 Node tests passing** (`node --test "tests/js/*.test.mjs"`)
 - [x] Full suite re-run after every stage
 - [x] Golden + conversation evaluation re-run after every stage that could affect routing
 - [x] Not one existing test weakened, skipped or had an assertion removed

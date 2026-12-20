@@ -97,13 +97,14 @@ python scripts/run_evaluation.py --full
 ```
 
 ```
-python -m pytest -q --basetemp=<scratch>
-  -> see the table below
+python -m pytest -q --basetemp=<scratch>      (six interleaved chunks)
+  -> 3635 passed, 2 skipped, 0 failed            (780 s)
+     3267 baseline + 368 new = 3635, exactly
 ```
 
 | Gate | Baseline | Final | Verdict |
 |---|---|---|---|
-| Unit + integration | 3267 / 2 / 0 | **3608 / 2 / 0** (shadow-mode run; see Regression Report §2 for exactly which bytes) | 0 failures |
+| Unit + integration | 3267 / 2 / 0 | **3635 / 2 / 0** | +368 tests, 0 failures, totals reconcile exactly |
 | Golden | 58/58 | **58/58** | held |
 | Conversation | 7/7 | **7/7** | held |
 | `recall@5` | 0.4685597391577106 | **0.4685597391577106** | **bit-identical** — no product recall was traded away |

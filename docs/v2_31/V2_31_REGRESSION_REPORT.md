@@ -77,35 +77,34 @@ node --test "tests/js/*.test.mjs"
 piece of evidence here: the routing and relevance work cost no product
 recall anywhere the evaluation covers.
 
-### Python suite
+### Python suite — measured on the final code
+
+Run as six interleaved file chunks (harness note 2):
 
 ```
-python -m pytest -q --basetemp=<scratch>      (shadow mode, full suite)
-  -> 3608 passed, 2 skipped, 0 failed          (1014 s)
+chunk 1 ::  615 passed in  38.45s
+chunk 2 ::  489 passed in  50.19s
+chunk 3 ::  495 passed in 295.94s
+chunk 4 :: 1077 passed, 2 skipped in 271.12s
+chunk 5 ::  375 passed in  92.38s
+chunk 6 ::  584 passed in  31.53s
+------------------------------------------------
+TOTAL      3635 passed, 2 skipped, 0 failed  (780 s)
 ```
 
-That run covers every line of application code in this release. The
-changes made *after* it were: comment and docstring text, the
-`RELEVANCE_GATE_MODE` note, `ruff`-equivalent import tidying, per-line
-line-ending restoration, and additive test files. Each of those test
-files was then run against the final code:
+**The totals reconcile exactly**, which is the evidence that chunking lost
+nothing:
 
 ```
-tests/test_analytics_foundation_v2_31a.py
-tests/test_support_routing_v2_31c.py
-tests/test_relevance_gate_v2_31d.py          -> 213 passed
-tests/test_control_center_v2_31b.py::TestDashboardSources -> 27 passed
-tests/test_core.py::TestSearchProducts
-tests/test_core.py::TestRelatedProducts
-tests/test_relevance_gate_v2_31d.py          -> 113 passed
+baseline passed            3267
+new tests added           + 368   (72 + 180 + 61 + 55)
+                          -----
+expected                   3635
+measured                   3635   <- match
+skipped  2 -> 2, failed  0 -> 0
 ```
 
-A single whole-suite process on the exact final bytes was attempted and
-**killed twice by the host running low on memory** (see harness note 2
-above), then restarted as four chunks. Its result is the one number in
-this report that is carried from a functionally-identical run rather than
-from the final bytes, and it is stated that way rather than rounded up to
-a claim.
+Zero failures and zero errors across all six chunks.
 
 ### Test additions
 
