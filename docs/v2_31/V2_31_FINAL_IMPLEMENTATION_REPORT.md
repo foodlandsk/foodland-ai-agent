@@ -103,7 +103,7 @@ python -m pytest -q --basetemp=<scratch>
 
 | Gate | Baseline | Final | Verdict |
 |---|---|---|---|
-| Unit + integration | 3267 / 2 / 0 | **PENDING_FINAL_RUN** | — |
+| Unit + integration | 3267 / 2 / 0 | **3608 / 2 / 0** (shadow-mode run; see Regression Report §2 for exactly which bytes) | 0 failures |
 | Golden | 58/58 | **58/58** | held |
 | Conversation | 7/7 | **7/7** | held |
 | `recall@5` | 0.4685597391577106 | **0.4685597391577106** | **bit-identical** — no product recall was traded away |

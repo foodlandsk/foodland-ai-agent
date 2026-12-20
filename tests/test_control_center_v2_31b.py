@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -47,44 +48,76 @@ INTELLIGENCE_SECTIONS = (
 WINDOWED_SECTIONS = tuple(s for s in INTELLIGENCE_SECTIONS if s not in ("filters", "system"))
 
 
+#: The analytics streams this suite isolates per test.
+_STREAM_FILES = (
+    ("ANALYTICS_LOG_PATH", "question_analytics.jsonl"),
+    ("EVENTS_LOG_PATH", "events.jsonl"),
+    ("ERROR_LOG_PATH", "backend_errors.jsonl"),
+    ("CUSTOMER_AUDIT_LOG_PATH", "customer_audit.jsonl"),
+    ("RECOMMENDATION_DECISIONS_LOG_PATH", "recommendation_decisions.jsonl"),
+    ("QUALITY_REVIEW_LOG_PATH", "quality_reviews.jsonl"),
+)
+
+#: Turns pushed through the REAL /chat pipeline to seed the streams -
+#: deliberately real records rather than hand-written fixture rows, so
+#: these API tests exercise exactly what production would produce.
+_SEED_QUESTIONS = (
+    "mate ryzu",
+    "Chcem robit Pad Thai pre 6. Co potrebujem?",
+    "Mate kansui?",
+    "doprava zadarmo",
+    "Potrebujem stornovat objednavku",
+)
+
+_SEED_EVENTS = (
+    {"event_type": "impression", "product_sku": "FL_1", "event_id": "v231b-e1"},
+    {"event_type": "impression", "product_sku": "FL_1", "event_id": "v231b-e1"},  # duplicate
+    {"event_type": "click", "product_sku": "FL_1", "event_id": "v231b-e2"},
+    {"event_type": "add_to_cart_attempt", "product_sku": "FL_1", "event_id": "v231b-e3"},
+    {"event_type": "add_to_cart_confirmed", "product_sku": "FL_1", "event_id": "v231b-e4"},
+)
+
+
+@pytest.fixture(scope="module")
+def _seeded_streams(tmp_path_factory) -> Path:
+    """Run the seed traffic through the real pipeline exactly ONCE.
+
+    The per-test fixture below copies the resulting files into its own
+    isolated directory. Fidelity is unchanged - every record was still
+    produced by the real `/chat` and `/events` path - but the pipeline is
+    invoked five times for the whole module instead of five times per
+    test, which for ~180 tests is the difference between a few seconds
+    and several minutes."""
+    seed_dir = tmp_path_factory.mktemp("v231b-seed")
+    with pytest.MonkeyPatch.context() as mp:
+        for var, filename in _STREAM_FILES:
+            mp.setenv(var, str(seed_dir / filename))
+        mp.setenv("ADMIN_READ_TOKEN", READ_TOKEN)
+        mp.setenv("ADMIN_OPERATIONS_TOKEN", OPS_TOKEN)
+        mp.setenv("FOODLAND_DEPLOYMENT_ENV", "production")
+        m._EVENT_WRITE_GUARD.reset()
+        for index, question in enumerate(_SEED_QUESTIONS):
+            client.post("/chat", json={"message": question, "session_id": f"v231b-{index}", "limit": 5})
+        for event in _SEED_EVENTS:
+            client.post("/events", json={"session_id": "v231b-events", **event})
+    return seed_dir
+
+
 @pytest.fixture
-def control_center(tmp_path, monkeypatch):
-    """An isolated Control Center with its own analytics streams and a real
-    handful of turns pushed through the REAL /chat pipeline - not
-    hand-written fixture rows, so the tests exercise the same records
-    production would produce."""
-    for var, filename in (
-        ("ANALYTICS_LOG_PATH", "question_analytics.jsonl"),
-        ("EVENTS_LOG_PATH", "events.jsonl"),
-        ("ERROR_LOG_PATH", "backend_errors.jsonl"),
-        ("CUSTOMER_AUDIT_LOG_PATH", "customer_audit.jsonl"),
-        ("RECOMMENDATION_DECISIONS_LOG_PATH", "recommendation_decisions.jsonl"),
-        ("QUALITY_REVIEW_LOG_PATH", "quality_reviews.jsonl"),
-    ):
-        monkeypatch.setenv(var, str(tmp_path / filename))
+def control_center(_seeded_streams, tmp_path, monkeypatch):
+    """An isolated Control Center: this test's own copy of the seeded
+    analytics streams, so a test that writes (a review, a new chat turn)
+    cannot affect any other."""
+    for var, filename in _STREAM_FILES:
+        source = _seeded_streams / filename
+        target = tmp_path / filename
+        if source.exists():
+            shutil.copyfile(source, target)
+        monkeypatch.setenv(var, str(target))
     monkeypatch.setenv("ADMIN_READ_TOKEN", READ_TOKEN)
     monkeypatch.setenv("ADMIN_OPERATIONS_TOKEN", OPS_TOKEN)
     monkeypatch.setenv("FOODLAND_DEPLOYMENT_ENV", "production")
     m._EVENT_WRITE_GUARD.reset()
-
-    for index, question in enumerate(
-        (
-            "mate ryzu",
-            "Chcem robit Pad Thai pre 6. Co potrebujem?",
-            "Mate kansui?",
-            "doprava zadarmo",
-            "Potrebujem stornovat objednavku",
-        )
-    ):
-        client.post("/chat", json={"message": question, "session_id": f"v231b-{index}", "limit": 5})
-    for event in (
-        {"event_type": "impression", "product_sku": "FL_1", "event_id": "v231b-e1"},
-        {"event_type": "impression", "product_sku": "FL_1", "event_id": "v231b-e1"},  # duplicate
-        {"event_type": "click", "product_sku": "FL_1", "event_id": "v231b-e2"},
-        {"event_type": "add_to_cart_attempt", "product_sku": "FL_1", "event_id": "v231b-e3"},
-        {"event_type": "add_to_cart_confirmed", "product_sku": "FL_1", "event_id": "v231b-e4"},
-    ):
-        client.post("/events", json={"session_id": "v231b-events", **event})
     return tmp_path
 
 

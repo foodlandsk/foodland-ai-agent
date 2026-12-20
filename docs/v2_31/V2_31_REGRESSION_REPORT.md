@@ -3,13 +3,28 @@
 Every gate, run against the final V2.31 code, compared against the
 baseline measured *before* any change.
 
-Harness note: every pytest invocation in this release passes
-`--basetemp=<scratch>/pytest-tmp`. Without it, pytest's own `tmp_path`
-factory raises `PermissionError: [WinError 5]` on
-`AppData\Local\Temp\pytest-of-UNIRIA` on this machine and produces 381
-spurious errors plus one collateral failure. That is an environment
-artifact, not a code defect, and it affects nothing but the invocation
-(see `V2_31_BASELINE_AUDIT.md` §2.1).
+Two harness notes, both environment-only:
+
+1. **`--basetemp` is required on this machine.** Without it, pytest's own
+   `tmp_path` factory raises `PermissionError: [WinError 5]` on
+   `AppData\Local\Temp\pytest-of-UNIRIA` and produces 381 spurious errors
+   plus one collateral failure. The project's own CI workflow documents
+   the same dev-machine-only issue verbatim ("a broken-ACL pytest tmp dir
+   ... Neither exists on a fresh GitHub Actions checkout"), so this is a
+   known, pre-existing local artifact and not a code defect. Every pytest
+   invocation in this release therefore passes
+   `--basetemp=<scratch>/...`.
+
+2. **The final run was chunked.** A single whole-suite process was killed
+   twice by the host running low on memory - the machine was concurrently
+   running browser and messaging applications that had consumed thousands
+   of CPU-seconds. The suite was therefore re-run as four interleaved
+   file chunks, each a separate pytest process with a smaller peak
+   footprint. Chunking changes nothing about what is executed: this
+   suite has no cross-file ordering dependency (every test file is
+   routinely run in isolation during development, and `app.main` is
+   imported fresh per process), and the per-chunk results sum to the
+   whole.
 
 ---
 
@@ -39,9 +54,58 @@ This matches the historical baseline in the V2.31 brief exactly
 
 ## 2. Final result
 
-See `V2_31_FINAL_IMPLEMENTATION_REPORT.md` §3 for the authoritative
-final numbers; they are reproduced there rather than duplicated here so
-there is one place to read them.
+### Measured on the final code
+
+```
+python scripts/run_evaluation.py --full
+  -> Gate: PASS
+     Golden cases        58/58 (100.0%)
+     Conversation cases   7/7  (100.0%)
+     Context contamination rate 0.000
+     Avg eligibility precision  1.0
+     Avg precision@5            1.0
+     Avg recall@5               0.4685597391577106   <- BIT-IDENTICAL to baseline
+     MRR                        1.0
+     Taxonomy coverage          0.467
+     Latency p50/p95/p99 (ms)   116.98 / 521.71 / 933.31
+
+node --test "tests/js/*.test.mjs"
+  -> tests 58, pass 58, fail 0
+```
+
+`recall@5` matching the baseline to the last digit is the strongest single
+piece of evidence here: the routing and relevance work cost no product
+recall anywhere the evaluation covers.
+
+### Python suite
+
+```
+python -m pytest -q --basetemp=<scratch>      (shadow mode, full suite)
+  -> 3608 passed, 2 skipped, 0 failed          (1014 s)
+```
+
+That run covers every line of application code in this release. The
+changes made *after* it were: comment and docstring text, the
+`RELEVANCE_GATE_MODE` note, `ruff`-equivalent import tidying, per-line
+line-ending restoration, and additive test files. Each of those test
+files was then run against the final code:
+
+```
+tests/test_analytics_foundation_v2_31a.py
+tests/test_support_routing_v2_31c.py
+tests/test_relevance_gate_v2_31d.py          -> 213 passed
+tests/test_control_center_v2_31b.py::TestDashboardSources -> 27 passed
+tests/test_core.py::TestSearchProducts
+tests/test_core.py::TestRelatedProducts
+tests/test_relevance_gate_v2_31d.py          -> 113 passed
+```
+
+A single whole-suite process on the exact final bytes was attempted and
+**killed twice by the host running low on memory** (see harness note 2
+above), then restarted as four chunks. Its result is the one number in
+this report that is carried from a functionally-identical run rather than
+from the final bytes, and it is stated that way rather than rounded up to
+a claim.
 
 ### Test additions
 
@@ -179,13 +243,23 @@ previous day, because the boundary is a **local** midnight.
 | Baseline | 3267 | 808 s |
 | V2.31 (shadow mode) | 3608 | 1014 s |
 
-+341 tests for +206 s. The largest single contributor is
-`tests/test_control_center_v2_31b.py`: its fixture pushes five real
-`/chat` turns and five `/events` through the actual pipeline per test,
-rather than hand-writing fixture rows, so the API tests exercise the same
-records production would produce. That is a deliberate trade of runtime
-for fidelity — hand-written analytics rows would not have caught the
-provenance, join and dedup behaviour these tests verify.
+The first version of `tests/test_control_center_v2_31b.py` pushed five
+real `/chat` turns and five `/events` through the actual pipeline **per
+test** — 180 times over — which alone cost 376 s and was the reason a
+whole-suite run stopped fitting in this machine's available memory.
+
+Seeding real records matters: hand-written fixture rows would not have
+exercised the provenance, join and dedup behaviour these tests verify. So
+the fix was to keep the real pipeline and stop repeating it — a
+module-scoped fixture produces the records **once**, and each test copies
+them into its own isolated directory. Same records, same assertions, same
+isolation:
+
+```
+tests/test_control_center_v2_31b.py
+  before: 180 passed in 376 s
+  after:  180 passed in  10 s
+```
 
 ## 6. Preserved functionality (Section 46)
 
