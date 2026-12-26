@@ -134,6 +134,21 @@ _PHRASE_MARKERS: dict[str, tuple[str, ...]] = {
         "bestellung stornieren",
         "huy don hang",     # VI
         "lemondas",         # HU lemondas (cancellation)
+        # V2.32a - PL/HU VERB forms, which is how these questions are
+        # actually typed. V2.31c shipped only the PL stem "anuluj" and the
+        # HU noun "lemondas", so the infinitives fell straight through to
+        # product search. Measured before this change: "Chce anulowac
+        # zamowienie" -> product_search with 5 products, and "Szeretnem
+        # lemondani a rendelest" -> product_search. Every marker here was
+        # verified at 0 hits against data/products.json and 0 new captures
+        # across the 11 627 customer questions in tests/*.jsonl.
+        "anulowac",                 # PL
+        "anulowanie zamowienia",    # PL
+        "zrezygnowac z zamowien",   # PL
+        "lemondani",                # HU
+        "lemondom",                 # HU
+        "visszamondani",            # HU
+        "rendelest lemond",         # HU
     ),
     TOPIC_ORDER_TRACKING: (
         "kde je moja objednav",
@@ -152,6 +167,15 @@ _PHRASE_MARKERS: dict[str, tuple[str, ...]] = {
         "gesperrt",
         "zablokowan",
         "deaktivovan",
+        # V2.32a - HU and VI had no blocked-account marker at all.
+        # Measured: "Miert van zarolva a fiokom?" and "Tai sao tai khoan
+        # cua toi bi khoa?" both returned product_search. 0 catalog hits.
+        "zarolva",          # HU
+        "zarolt",           # HU
+        "letiltva",         # HU
+        "letiltott",        # HU
+        "bi khoa",          # VI
+        "khoa tai khoan",   # VI
     ),
     TOPIC_ACCOUNT_ACCESS: (
         "neviem sa prihlasit",
@@ -189,6 +213,21 @@ _PHRASE_MARKERS: dict[str, tuple[str, ...]] = {
         "rabattcode",
         "rabatt kod",
         "kupony",
+        # V2.32a - CZ/PL/HU/VI. V2.31c covered SK, EN and DE only, so four
+        # of the seven storefronts fell through to product search on a
+        # question Foodland can already answer ("Kde zadam zlavovy
+        # kupon?"). Measured before this change: "Kde zadam slevovy kod?"
+        # (CZ), "Gdzie wpisac kod rabatowy?" (PL) and "Nhap ma giam gia o
+        # dau?" (VI) each returned 5 unrelated products; the HU form
+        # returned product_search. 0 catalog hits each.
+        "slevovy kod",      # CZ
+        "slevovy kupon",    # CZ
+        "kod rabatowy",     # PL
+        "kupon rabatowy",   # PL
+        "kedvezmeny kod",   # HU
+        "kedvezmenykod",    # HU
+        "ma giam gia",      # VI
+        "ma khuyen mai",    # VI
     ),
     TOPIC_B2B_PRICING: (
         "na ico",

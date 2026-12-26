@@ -34,7 +34,7 @@ from pathlib import Path
 #: The Foodland AI Seller application version. Bumped by hand as part of a
 #: release, which is the point: it is a statement about what this code IS,
 #: not a build number that drifts on its own.
-APP_VERSION = "2.31.0"
+APP_VERSION = "2.32.0"
 
 #: Schema version for the analytics records this build writes. Bumped
 #: whenever a record gains or changes a field, so a reader can tell a

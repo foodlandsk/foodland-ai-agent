@@ -5858,6 +5858,24 @@ EN_LANGUAGE_MARKERS = frozenset({
     "that", "can", "could", "would", "recommend", "delivery",
     "shipping", "allergy", "allergic", "recipe", "ingredients",
     "product", "products", "thanks", "thank",
+    # V2.32a - customer-SUPPORT vocabulary. The set above was tuned for
+    # product/recipe/allergen questions (note "ingredients", "recipe",
+    # "allergic"), so an English SUPPORT question scored below the
+    # two-hit threshold and was answered in Slovak. Measured before this
+    # change: "I need to cancel my order" -> 0 hits -> "sk", and "Where do
+    # I enter a discount code?" -> 1 hit -> "sk". V2.31c shipped
+    # English escalation text for exactly these questions
+    # (app/support_routing.py), and the customer never saw it.
+    #
+    # Checked against the 11 627 customer questions in tests/*.jsonl:
+    # every word below flips ZERO existing questions to English, so no
+    # Slovak customer starts receiving English text. Slovak "my" (= "we")
+    # is deliberately EXCLUDED despite being common in English support
+    # phrasing - it is the one candidate that could pair with the existing
+    # "do" marker ("my do ...") and misdetect a Slovak sentence.
+    "cancel", "order", "account", "password", "refund", "invoice",
+    "blocked", "need", "where", "email", "login", "register", "payment",
+    "discount", "code", "complaint", "support", "help", "track",
 })
 
 
